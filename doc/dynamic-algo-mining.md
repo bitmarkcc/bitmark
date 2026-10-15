@@ -480,9 +480,27 @@ no-solution branch (`β·(1−α)·r`, §4). An algo that varies α must therefo
 return a sensible baseline in that case. Soft-fork safety is unaffected either way:
 Q32 encoding guarantees `α < 1`, so `α·r ≤ r` always.
 
-A solution-dependent α does carry an incentive cost worth stating. A pool keeps
-`r − α·r`, so it prefers the *lowest* α among valid candidates. If an algo pays more
-for better work, pools will systematically include the weakest solution that still
+A solution-dependent α carries two incentive costs, and the first is severe enough that
+an algo should not vary α between the solution and no-solution cases at all.
+
+**Varying α across the branches cancels β out of the include decision.** §4.2's
+condition assumes one α; with `α_sol` and `α_none` it is really
+```
+include  ⇔  (1−α_sol)(S+F+P)  >  β(1−α_none)(S+F+c)
+```
+Set `α_sol = 1/2, α_none = 0, β = 1/2` — the obvious-looking "pay the dynamic miner
+only when there is one" — and both sides carry the same factor 1/2, leaving
+`include ⇔ P > c`. The `(1−β)/β·(S+F)` term is gone and **β is no longer a lever**: the
+primitive miner's own take is `(S+F)/2` either way, so it gains nothing from a solution
+beyond that solution tx's fee, while paying for a `verify()` run that can cost the whole
+per-block gas budget (§8.6). Early in a chain's life, where `F` and the pot `P` are both
+near zero, a rational miner then never includes a solution and the slot's dynamic algo is
+inert. Holding α constant keeps the intended comparison, `(1−α)(S+F+P) > β(1−α)(S+F+c)`,
+under which the primitive miner's take doubles from `r/4` to `r/2` by including.
+
+**Varying α among valid solutions points the quality gradient the wrong way.** A pool
+keeps `r − α·r`, so it prefers the *lowest* α among valid candidates. If an algo pays
+more for better work, pools will systematically include the weakest solution that still
 clears the difficulty threshold. The threshold remains the real floor on quality; the
 gradient above it points the wrong way. An algo wanting to reward quality above the
 floor should be designed with that in mind (or keep α context-only, which makes pools
@@ -490,8 +508,8 @@ indifferent). This is also why the node's template builder cannot simply pick th
 highest-feerate solution once α varies — selection becomes a revenue decision (§6bis).
 
 The reference algos in `contrib/dynamicalgo/` (`keccak_algo.c`, `whirlpool_algo.c`)
-implement this signature, writing `α = β = 0.5` (`0x80000000` in Q32) on a valid
-solution and `α = 0, β = 0.5` on no valid solution — recovering the r/2 // r/4 split.
+implement this signature, writing `α = β = 0.5` (`0x80000000` in Q32) **constantly**,
+whether or not the solution is valid — which is what gives the r/2 // r/4 split.
 Both are pure hash-PoW: stateless, importing nothing. That directory also holds
 `chain_probe.c`, a fixture driving every `chain.*` accessor and both I/O budgets, and
 two harnesses that run a module through the node's own `RunAlgoVerify` and through the
@@ -564,6 +582,14 @@ where `P` is the slot's solution pot (§4.5), released into `F` by the including
 `α` cancels — it sets the dynamic/primitive SPLIT but not the include decision. `β`
 is the lever: `β→0` ⇒ include almost anything; `β = 1/2` ⇒ include iff `c < S+F+2P`;
 `β→1` ⇒ never include.
+
+**That cancellation requires ONE α.** It holds because the same `(1−α)` appears on both
+sides, which is true only if the algo reports the same α for the no-solution branch as
+for a valid one. An algo that reports a different `α_none` breaks the identity and can
+destroy the β lever entirely — see §3.1's note on solution-dependent α, where
+`α_sol = 1/2, α_none = 0` collapses the condition to `P > c`. Algos should hold α
+constant across the two branches for this reason; vary it, and this whole subsection no
+longer describes the miner's decision.
 
 The `P/β` term is what makes the incentive **self-correcting**: every block a slot goes
 without a solution adds `(1−T)·F` to its pot, so the threshold rises until inclusion is

@@ -47,8 +47,11 @@ for a in keccak_algo whirlpool_algo; do
 done
 
 echo "== reward path through the node bridge =="
-# A valid solution pays the dynamic miner alpha=0.5 and the primitive miner beta=0.5;
-# with no valid solution alpha drops to 0 while beta is unchanged (doc sec 3-4).
+# Both reference algos report alpha = beta = 0.5 CONSTANTLY, whether or not the solution
+# is valid, which is what gives the r/2 // r/4 split (doc sec 3.1, 4, 4.2). Asserting the
+# invariance is the point: an algo that dropped alpha to 0 on the no-solution branch would
+# cancel beta out of the primitive miner's include decision and leave it with no reason to
+# carry a solution at all. solution_valid, not alpha, is what distinguishes the branches.
 for a in keccak_algo whirlpool_algo; do
     o=$(./aot_harness "$a.aot" 2100ffff 2>/dev/null)
     expect "$a easy target: ok"       "$(field "$o" ok)" "1"
@@ -58,7 +61,7 @@ for a in keccak_algo whirlpool_algo; do
     o=$(./aot_harness "$a.aot" 03000001 2>/dev/null)
     expect "$a hard target: ok"       "$(field "$o" ok)" "1"
     expect "$a hard target: invalid"  "$(field "$o" solution_valid)" "0"
-    expect "$a hard target: alpha=0"  "$(field "$o" alpha)" "0x00000000"
+    expect "$a hard target: alpha"    "$(field "$o" alpha)" "0x80000000"
     expect "$a hard target: beta"     "$(field "$o" beta)" "0x80000000"
 done
 

@@ -31,6 +31,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,28 @@ constexpr int ACTIVATION_DELAY = 720;    // blocks after a qualifying window bef
 constexpr int YEAR_BLOCKS = 720 * 365;   // 262800 blocks (~1 year), for the fee floor
 
 using valtype = std::vector<unsigned char>;
+
+//! First height at which the version-5 dynamic fork was active -- the first block
+//! ConnectBlock recorded into the activation store. Recording starts there and is gapless
+//! afterwards even if the miner-signalled gate later lapses (see validation.cpp, "Start
+//! tracking at the first block for which the fork is active"), so the store's fee history
+//! is exactly [F, tip]. That is what ComputeConnect's `year_blocks` counts, and no window
+//! can activate until it reaches VP -- so this RPC needs F to report the same verdict
+//! consensus will reach. std::nullopt when the fork is active nowhere in [1, E].
+//!
+//! Scanned forward rather than binary-searched: IsSuperMajorityPerAlgo is not monotonic in
+//! height (an algo can fall below 94-of-125 again). Cheap below the Multi-PoW fork, where
+//! GetPrevAlgoBlockIndex returns immediately, and bounded by the far costlier per-block
+//! disk reads this RPC already does over the same range.
+std::optional<int> DynamicForkFirstActive(const CChain& chain, int E, const Consensus::Params& params)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    for (int h = 1; h <= E; ++h) {
+        const CBlockIndex* pindex{chain[h]};
+        if (pindex && DynamicForkActive(pindex->pprev, params)) return h;
+    }
+    return std::nullopt;
+}
 
 // The vote parsing, per-block tally, fee floor and window-winner logic live in the shared
 // consensus module dynamicalgo/algovote.h, so this informational RPC and the consensus
@@ -70,7 +93,13 @@ static RPCHelpMan getalgovote()
         "(OP_RETURN OP_VOTE <branch> <slot>) gets fee weight floor(tx_fee/num_outputs);\n"
         "a STAKE_VOTE output (CSV-locked, self-describing) gets stake weight equal to\n"
         "its value when its timelock is at least the voting period. The fee floor is\n"
-        "6.25% of an average window's total fees over the prior year.\n",
+        "6.25% of an average window's total fees over the prior year.\n"
+        "A window also has to clear the activation store's fee-history warm-up: the store\n"
+        "only records from the dynamic fork's activation on, and no window can activate\n"
+        "until its basis (the blocks ending at the window's first block - 1) holds\n"
+        "nVotingPeriod recorded blocks. So the earliest anchor that can ever activate is\n"
+        "fork + nVotingPeriod -- see `earliest_anchor`. Votes cast before that are still\n"
+        "recorded and tallied, but can never activate; `blocked_by` says so explicitly.\n",
         {
             {"slot", RPCArg::Type::NUM, RPCArg::Optional::NO, "The mPoW slot (0.." + strprintf("%d", NUM_ALGOS - 1) + ")"},
             {"height", RPCArg::Type::NUM, RPCArg::DefaultHint{"tip"}, "Evaluate as of this chain height (top of the search range)"},
@@ -83,6 +112,8 @@ static RPCHelpMan getalgovote()
                     {RPCResult::Type::NUM, "from", "First block height searched (>= tip - MAX_PUSHCODE_DEPTH)"},
                     {RPCResult::Type::NUM, "to", "Last block height searched (the tip, or `height`)"},
                 }},
+                {RPCResult::Type::NUM, "fork_active_from", /*optional=*/true, "First height at which the dynamic fork was active, i.e. where the activation store began recording; null if it is active nowhere in range"},
+                {RPCResult::Type::NUM, "earliest_anchor", /*optional=*/true, "Lowest window anchor that can ever activate (fork_active_from + nVotingPeriod); null if the fork is not active"},
                 {RPCResult::Type::OBJ, "window", /*optional=*/true, "The reported voting window (the winning one, else the latest vote-anchored complete window); null if none", {
                     {RPCResult::Type::NUM, "from", "First block of the 5760-block window (anchor)"},
                     {RPCResult::Type::NUM, "to", "Last block of the window"},
@@ -91,6 +122,10 @@ static RPCHelpMan getalgovote()
                 {RPCResult::Type::STR_AMOUNT, "stake_total", /*optional=*/true, "Total stake cast in the window"},
                 {RPCResult::Type::STR_AMOUNT, "fee_floor", /*optional=*/true, "Minimum fee_total to qualify: 6.25% of an average window's fees over the prior year"},
                 {RPCResult::Type::BOOL, "fee_floor_met", /*optional=*/true, "Whether fee_total >= fee_floor"},
+                {RPCResult::Type::NUM, "fee_history_blocks", /*optional=*/true, "Recorded blocks in this window's fee-history basis (consensus's year_blocks)"},
+                {RPCResult::Type::NUM, "fee_history_required", /*optional=*/true, "Blocks the basis must hold before any window can activate (nVotingPeriod)"},
+                {RPCResult::Type::BOOL, "activation_eligible", /*optional=*/true, "Whether this window clears the fee-history warm-up. False means no winner can be reported for it however the votes fall"},
+                {RPCResult::Type::STR, "blocked_by", /*optional=*/true, "Present only when a branch wins this window on votes alone but the warm-up blocks it: names the branch and the earliest anchor that could activate"},
                 {RPCResult::Type::ARR, "candidates", /*optional=*/true, "Per-branch tallies for the window", {
                     {RPCResult::Type::OBJ, "", "", {
                         {RPCResult::Type::STR_HEX, "branch", "The voted branch content hash"},
@@ -129,6 +164,13 @@ static RPCHelpMan getalgovote()
             CAmount rep_fee_total{0}, rep_stake_total{0}, rep_fee_floor{0};
             int rep_f{-1};
             int E{0}, search_lo{0};
+            // The activation store's fee-history warm-up (see DynamicForkFirstActive): a
+            // window is only eligible once its basis holds VP recorded blocks. Reported so
+            // a caller can tell "no winner" from "a winner consensus will refuse".
+            std::optional<int> fork_from;
+            int rep_year_blocks{0};
+            bool rep_eligible{false};
+            uint256 blocked_branch;   // set when only the warm-up kept a branch from winning
 
             {
                 LOCK(cs_main);
@@ -140,6 +182,7 @@ static RPCHelpMan getalgovote()
                     if (E < 0 || E > tip_height) throw JSONRPCError(RPC_INVALID_PARAMETER, "height out of range");
                 }
                 search_lo = std::max(0, E - (int)MAX_PUSHCODE_DEPTH + 1);
+                fork_from = DynamicForkFirstActive(chain, E, chainman.GetConsensus());
 
                 // Pass 1: read [search_lo, E] once, collecting per-block vote data for
                 // slot s (sparse) and per-block total fees (dense, for the floor).
@@ -161,16 +204,23 @@ static RPCHelpMan getalgovote()
                 // Prefix sums of block fees -> O(1) year-fee (the fee floor's basis).
                 std::vector<CAmount> pref(fees.size() + 1, 0);
                 for (size_t i = 0; i < fees.size(); ++i) pref[i + 1] = pref[i] + fees[i];
-                auto fee_floor_at = [&](int f) -> CAmount {
-                    // 6.25% of an AVERAGE voting window's fees, over the fee history
-                    // ending at f-1 (== year_fees / 730 once a full year is available;
-                    // normalized by the number of blocks actually summed, which here may
-                    // be truncated to search_lo).
+                // Consensus sums fees only over heights the activation store RECORDED, which
+                // begins at the fork, so the history cannot reach below it however far back
+                // this RPC happens to have scanned.
+                const int store_lo{fork_from ? std::max(search_lo, *fork_from) : search_lo};
+                // Returns the number of blocks summed (consensus's `year_blocks`) and sets
+                // `floor_out` to 6.25% of an AVERAGE voting window's fees over the history
+                // ending at f-1 (== year_fees / 730 once a full year is available; normalized
+                // by the count actually summed).
+                auto fee_history_at = [&](int f, CAmount& floor_out) -> int {
+                    floor_out = 0;
                     const int ye{f - 1};
-                    if (ye < search_lo) return 0;
-                    const int ys{std::max(search_lo, ye - YEAR_BLOCKS + 1)};
-                    return dynamicalgo::VoteFeeFloor(pref[ye - search_lo + 1] - pref[ys - search_lo],
-                                                     ye - ys + 1, voting_period);
+                    if (ye < store_lo) return 0;
+                    const int ys{std::max(store_lo, ye - YEAR_BLOCKS + 1)};
+                    const int n{ye - ys + 1};
+                    floor_out = dynamicalgo::VoteFeeFloor(pref[ye - search_lo + 1] - pref[ys - search_lo],
+                                                          n, voting_period);
+                    return n;
                 };
 
                 // Pass 2: latest anchored winning window. A candidate window starts at a
@@ -191,20 +241,31 @@ static RPCHelpMan getalgovote()
                             cand[b].stake += t.stake;           ktot += t.stake;
                         }
                     }
-                    const CAmount floor{fee_floor_at(f)};
+                    CAmount floor{0};
+                    const int year_blocks{fee_history_at(f, floor)};
+                    // ComputeConnect's guard: a window cannot land until its fee-history
+                    // basis holds VP recorded blocks, which defers the first possible
+                    // activation to fork + 2*VP + D. Without mirroring it here this RPC
+                    // reports an activation consensus will silently refuse.
+                    const bool eligible{year_blocks >= voting_period};
 
                     uint256 b;
                     bool found{false};
                     if (const auto win{dynamicalgo::VoteWindowWinner(cand, floor)}) {
                         b = *win; found = true;
                     }
+                    const bool anchored{found && it->second.count(b) > 0};
 
                     if (rep_f < 0) { // latest candidate window: report it if no winner
-                        rep_f = f; rep_cand = cand; rep_fee_total = ftot; rep_stake_total = ktot; rep_fee_floor = floor;
+                        rep_f = f; rep_cand = cand; rep_fee_total = ftot; rep_stake_total = ktot;
+                        rep_fee_floor = floor; rep_year_blocks = year_blocks; rep_eligible = eligible;
+                        if (anchored) blocked_branch = b;   // would have won but for the warm-up
                     }
-                    if (found && it->second.count(b)) { // winner voted for in the FIRST block
+                    if (anchored && eligible) {
                         have_winner = true; winner = b; win_f = f;
-                        rep_f = f; rep_cand = cand; rep_fee_total = ftot; rep_stake_total = ktot; rep_fee_floor = floor;
+                        rep_f = f; rep_cand = cand; rep_fee_total = ftot; rep_stake_total = ktot;
+                        rep_fee_floor = floor; rep_year_blocks = year_blocks; rep_eligible = eligible;
+                        blocked_branch.SetNull();
                         break;
                     }
                 }
@@ -216,6 +277,13 @@ static RPCHelpMan getalgovote()
             search.pushKV("from", search_lo);
             search.pushKV("to", E);
             result.pushKV("search", search);
+            if (fork_from) {
+                result.pushKV("fork_active_from", *fork_from);
+                result.pushKV("earliest_anchor", *fork_from + voting_period);
+            } else {
+                result.pushKV("fork_active_from", UniValue());
+                result.pushKV("earliest_anchor", UniValue());
+            }
 
             if (rep_f >= 0) {
                 UniValue window(UniValue::VOBJ);
@@ -226,6 +294,17 @@ static RPCHelpMan getalgovote()
                 result.pushKV("stake_total", ValueFromAmount(rep_stake_total));
                 result.pushKV("fee_floor", ValueFromAmount(rep_fee_floor));
                 result.pushKV("fee_floor_met", rep_fee_total >= rep_fee_floor);
+                result.pushKV("fee_history_blocks", rep_year_blocks);
+                result.pushKV("fee_history_required", voting_period);
+                result.pushKV("activation_eligible", rep_eligible);
+                if (!blocked_branch.IsNull()) {
+                    result.pushKV("blocked_by", strprintf(
+                        "fee-history warm-up: branch %s wins this window but its basis holds "
+                        "only %d of the %d recorded blocks the activation guard requires; the "
+                        "earliest anchor that can activate is %d",
+                        blocked_branch.GetHex(), rep_year_blocks, voting_period,
+                        fork_from ? *fork_from + voting_period : 0));
+                }
                 UniValue arr(UniValue::VARR);
                 {
                     LOCK(cs_main);

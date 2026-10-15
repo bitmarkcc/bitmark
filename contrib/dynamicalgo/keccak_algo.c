@@ -5,9 +5,10 @@
 //
 // returns 0 if Keccak256(anchor_hash||payout||nonce) meets the nBits target, else 1,
 // and writes the reward fractions alpha,beta as two little-endian u32 in Q32 fixed
-// point (value = u32 / 2^32; whole u32 range is [0,1)): valid solution =>
-// alpha=beta=0.5 (0x80000000); no valid solution => alpha=0 (no dynamic miner to
-// pay), beta=0.5 (constant here). See doc/dynamic-algo-mining.md sec 3-4.
+// point (value = u32 / 2^32; whole u32 range is [0,1)): alpha = beta = 0.5
+// (0x80000000), CONSTANT, whether or not the solution is valid -- which is what gives
+// the r/2 // r/4 split of doc/dynamic-algo-mining.md sec 3-4 and keeps beta a working
+// inclusion lever (see the note at put_ab).
 // Integer-only / deterministic / freestanding.
 //
 // This is a PURE HASH-POW algo: it is stateless and ignores the chain entirely, so
@@ -114,10 +115,23 @@ static void target_from_nbits(u32 nbits, u8 t[32]) {
 // out_ab holds alpha then beta as little-endian u32 in Q32 fixed point (value*2^32,
 // so 0.5 = 0x80000000, 0.0 = 0). Node reward math is pure integer; the whole u32
 // range maps to [0,1) so 0<=alpha,beta<1 is automatic.
+//
+// BOTH ARE CONSTANT, and alpha deliberately so. The node prices a no-solution block at
+// beta*(1-alpha)*r, so a solution-dependent alpha cancels the beta out of the primitive
+// miner's include/exclude comparison: with alpha=0 when there is no solution, including a
+// solution pays (1-0.5)(S+F+P) against excluding it at beta*(1-0)(S+F+c), i.e. include iff
+// P > c. The whole (1-beta)/beta*(S+F) term of doc sec 4.2 disappears and beta stops being
+// a lever -- on a chain with few fees the pot P is ~0 and a rational miner never includes
+// a solution at all. Holding alpha constant restores the intended comparison,
+// 0.5(S+F+P) > 0.25(S+F+c), i.e. include iff c < (S+F) + 2P: the primitive miner's own
+// take DOUBLES from 0.25r to 0.5r by including, which is what makes the solution worth
+// carrying. The cost of this choice is that a slot whose algo nobody solves pays its
+// primitive miner 0.25r rather than 0.5r; that is the intended pressure, and sec 4.2's
+// P/beta term is what makes it self-correcting.
 static void put_u32le(u8 *p, u32 v) { p[0]=v; p[1]=v>>8; p[2]=v>>16; p[3]=v>>24; }
-static void put_ab(u8 *out_ab, int solution_valid) {
-    put_u32le(out_ab,     solution_valid ? 0x80000000u : 0u); // alpha: 0.5 or 0
-    put_u32le(out_ab + 4, 0x80000000u);                       // beta: 0.5 (constant)
+static void put_ab(u8 *out_ab) {
+    put_u32le(out_ab,     0x80000000u); // alpha: 0.5, constant (see above)
+    put_u32le(out_ab + 4, 0x80000000u); // beta:  0.5, constant
 }
 
 // ---- dynamic-algo verifier -------------------------------------------------
@@ -128,7 +142,9 @@ int verify(const u8 *anchor_hash,
            u32 nbits,
            const u8 *nonce, u32 nonce_len,
            u8 *out_ab) {           // OUT: alpha(u32 Q32) || beta(u32 Q32), LE
-    put_ab(out_ab, 0);                  // default: no valid solution (alpha=0, beta=0.5)
+    put_ab(out_ab);                     // alpha, beta: constant, and set on EVERY path
+                                        // (incl. the early return and the node's
+                                        // empty-solution probe for the no-solution branch)
 
     u64 total = (u64)32 + payout_len + nonce_len;
     if (total > PREIMAGE_MAX) return 1;
@@ -147,8 +163,7 @@ int verify(const u8 *anchor_hash,
         if (digest[i] < target[i]) { meets = 1; break; }
         if (digest[i] > target[i]) { meets = 0; break; }
     }
-    if (meets) put_ab(out_ab, 1);        // valid solution => alpha=beta=0.5
-    return meets ? 0 : 1;
+    return meets ? 0 : 1;                // alpha/beta already written, unconditionally
 }
 
 // ---- chain access: reference idiom (not used by keccak) --------------------
@@ -197,8 +212,11 @@ int selftest(void) {
     const u8 payout[3] = {0x6a, 0x00, 0x00};
     const u8 nonce[8] = {0};
     u8 ab[8];
+    // alpha and beta are CONSTANT 0.5, so both the failing and the passing call must
+    // report 0x80000000 for each -- that invariance IS the inclusion incentive (put_ab).
     if (verify(anchor, payout, 3, 0x03000001, nonce, 8, ab) != 1) return 2;
-    if (ab[0] || ab[1] || ab[2] || ab[3]) return 4;                                   // alpha == 0 on fail
+    if (ab[3] != 0x80 || ab[0] || ab[1] || ab[2]) return 4;                           // alpha == 0.5 on FAIL too
+    if (ab[7] != 0x80 || ab[4] || ab[5] || ab[6]) return 7;                           // beta  == 0.5 on fail
     if (verify(anchor, payout, 3, 0x2100ffff, nonce, 8, ab) != 0) return 3;
     if (ab[3] != 0x80 || ab[0] || ab[1] || ab[2]) return 5;                           // alpha == 0.5 (0x80000000) on pass
     if (ab[7] != 0x80 || ab[4] || ab[5] || ab[6]) return 6;                           // beta == 0.5 (0x80000000)
