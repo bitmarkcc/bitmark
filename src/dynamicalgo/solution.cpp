@@ -4,10 +4,12 @@
 
 #include <dynamicalgo/solution.h>
 
+#include <primitives/algo.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <script/solver.h>
+#include <tinyformat.h>
 
 #include <utility>
 
@@ -49,9 +51,27 @@ bool ExtractFromTx(const CTransaction& tx, BlockSolution& out, std::string& why_
         by_seq[c.seq] = &c.bytes;
     }
 
+    // seq=0 is <slot><payout scriptPubKey>; seq=1..N-1 concatenated is the solution.
+    //
+    // The slot byte is ROUTING metadata and deliberately NOT part of what verify() hashes:
+    // `payout` below is still the bare scriptPubKey, so the preimage is unchanged and the
+    // seed binds the payment target exactly as before. The slot needs no cryptographic
+    // binding -- a block's branch, anchor and nBits are all slot-specific already (sec
+    // 2.1bis), so a mis-tagged solution simply fails wherever it is presented. Its only
+    // job is to let a miner route the transaction BEFORE spending a verifier run, and to
+    // keep a block whose slot cannot pay for a solution from consuming one.
+    const std::vector<unsigned char>& head{*by_seq[0]};
+    if (head.size() < 2) {
+        why_not = "solution chunk seq=0 is too short for <slot><payout>";
+        return false;
+    }
+    if (head[0] >= NUM_ALGOS) {
+        why_not = strprintf("solution slot tag %u out of range (0..%d)", head[0], NUM_ALGOS - 1);
+        return false;
+    }
     out.found = true;
-    // seq=0 is the payout scriptPubKey; seq=1..N-1 concatenated is the solution.
-    out.payout = *by_seq[0];
+    out.slot = head[0];
+    out.payout.assign(head.begin() + 1, head.end());
     for (size_t i = 1; i < n; ++i) {
         out.bytes.insert(out.bytes.end(), by_seq[i]->begin(), by_seq[i]->end());
     }

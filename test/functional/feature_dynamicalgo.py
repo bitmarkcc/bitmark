@@ -308,10 +308,15 @@ class DynamicAlgoTest(BitcoinTestFramework):
         on a ~150-byte transaction."""
         return self.nodes[0].sendrawtransaction(tx.serialize().hex(), 0)
 
-    def solution_tx(self, solution_bytes, payout_spk, fee):
-        """A relayable solution tx: payout in seq=0, the solution in seq=1."""
+    def solution_tx(self, solution_bytes, payout_spk, fee, slot=None):
+        """A relayable solution tx: <slot><payout> in seq=0, the solution in seq=1.
+
+        The slot byte is routing metadata, not part of the verify() preimage -- it is what
+        keeps a block of another slot from consuming the tx for its fee (doc sec 2.1).
+        """
         tx = self.wallet.create_self_transfer(fee=fee)["tx"]
-        tx.vout.append(solution_output(0, payout_spk))
+        tag = SLOT if slot is None else slot
+        tx.vout.append(solution_output(0, bytes([tag]) + payout_spk))
         tx.vout.append(solution_output(1, solution_bytes))
         return tx
 

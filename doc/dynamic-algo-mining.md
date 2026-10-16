@@ -80,11 +80,30 @@ transaction (they fund it with a small UTXO of their own — a tx cannot be inpu
 It carries both the payout commitment and the solution chunks, and the block's PoW
 commits to it via the merkle root like any tx.
 
-**Payout commitment.** The dynamic miner's payout scriptPubKey is the **`seq = 0`
-chunk** of the solution stream; the solution bytes fed to `verify()` are the
-concatenation of `seq = 1..N-1`. (One uniform rule for both the solution-tx and
-coinbase forms — no separate marker output — and a scriptPubKey easily fits one
-`≤ 520 B` chunk.) It serves two roles:
+**Slot tag and payout commitment.** The **`seq = 0` chunk** is `<slot><payout
+scriptPubKey>` — one byte naming the mPoW slot this solution is for, then the dynamic
+miner's payout scriptPubKey; the solution bytes fed to `verify()` are the concatenation
+of `seq = 1..N-1`. (One uniform rule for both the solution-tx and coinbase forms — no
+separate marker output — and a scriptPubKey easily fits one `≤ 520 B` chunk.)
+
+The **slot tag** exists because nothing else in the transaction says which slot a
+solution targets, and that is not merely an inefficiency. A solution tx is an ordinary
+fee-paying transaction, so feerate selection puts it in whatever block comes next, and a
+block whose slot has no active algo consumes it for **nothing**: `ResolveAlgoReward`
+returns early on `!branch` without even parsing it, and the solver has paid a fee to hand
+a stranger's block a fee. With one slot of eight activated that is the *usual* outcome.
+The tag lets a miner keep such a transaction out of a block that cannot pay for it
+(§6bis), and lets candidate selection discard other slots' solutions before spending any
+of its per-epoch `verify()` budget (§2.1quater).
+
+The tag is **routing metadata, not a commitment**: `payout` excludes it, so the seed below
+is unchanged and binds the payment target exactly as before. The slot needs no
+cryptographic binding because a block's branch, anchor and nBits are all slot-specific
+already (§2.1bis) — a mis-tagged solution fails wherever it is presented, so mis-tagging
+gains nothing, and re-tagging someone else's solution only gets the copy filtered while
+the original stands.
+
+The payout then serves two roles:
 1. **Seed binding.** `seed = Hash256(payout_scriptPubKey || anchor_hash)`, where
    `anchor_hash` is the hash of the previous block **of this block's own mPoW slot**
    (§2.1bis), not the immediate parent. The solution is bound to the payout, so no
@@ -1184,11 +1203,15 @@ the parent chain per `dynamic-algo-voting.md`, so a block can't self-activate):
    `OP_SOLUTION` output — the coinbase (§2.2) or a solution tx (§2.1). That ONE tx is
    the block's solution source; every later solution-bearing tx is ignored entirely,
    never parsed and never verified (§2.1quater). Within it, order its `OP_SOLUTION`
-   outputs by `seq` (0..N-1, contiguous/unique): the `seq = 0` chunk is the committed
-   `payout_scriptPubKey`, and `seq = 1..N-1` concatenated is the solution. If no tx
-   carries one — **or that tx's set is malformed**, i.e. a `seq` that is non-minimal,
-   negative, out of range or duplicated — the block simply **has no solution** and
-   takes the no-solution branch of step 5. It is never *invalid* for this.
+   outputs by `seq` (0..N-1, contiguous/unique): the `seq = 0` chunk is
+   `<slot><payout_scriptPubKey>`, and `seq = 1..N-1` concatenated is the solution. If no
+   tx carries one — **or that tx's set is malformed**, i.e. a `seq` that is non-minimal,
+   negative, out of range or duplicated, or a `seq = 0` chunk shorter than two bytes or
+   naming a slot outside `[0, NUM_ALGOS)` — the block simply **has no solution** and
+   takes the no-solution branch of step 5. It is never *invalid* for this. Note the slot
+   tag is NOT checked against the block's own slot here: a wrong tag needs no rule,
+   because the branch and anchor it would be verified against are the block's slot's and
+   it simply fails. The tag is for the MINER's routing (§2.1, §6bis).
 4. **Execute.** Load the slot's materialized algo module; run
    `verify(anchor_hash, payout, nbits, solution, out_ab)` under the gas/memory/I-O
    limits (§8), with the slot's previous blocks served through the `chain.*` imports
@@ -1817,8 +1840,8 @@ make a node recompute. `chain_unavailable` is the sole exclusion.
   and clamping it up to 0 is a *raise* = hard fork; leave it (the dynamic split already
   handles negative `S` safely, §4.4). Priority: finish the dynamic-algo mechanism first.
 - Solution assembly: RESOLVED -- no consensus `MAX_SOLUTION_BYTES` (block weight + gas
-  bound it, §2.1); payout scriptPubKey is the `seq=0` chunk, solution is `seq=1..N-1`
-  (§2.1); assembled by `dynamicalgo::ExtractBlockSolution`.
+  bound it, §2.1); the `seq=0` chunk is `<slot><payout scriptPubKey>` and the solution is
+  `seq=1..N-1` (§2.1); assembled by `dynamicalgo::ExtractBlockSolution`.
 - `submitsolution`-style RPC for handing a solution tx to the node, bypassing mempool
   ranking (§2.1quater). A convenience, not a defence.
 - Relay of solution txs (policy, not consensus): **implemented** — `OP_SOLUTION`

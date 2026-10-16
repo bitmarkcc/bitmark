@@ -567,6 +567,140 @@ static RPCHelpMan setminingalgo()
     };
 }
 
+// Bitmark: cap on a coinbase-carried solution. The coinbase shares the block weight limit
+// with everything else, so a fat solution would squeeze out the fee-paying transactions
+// the block is otherwise built from. 100 kB is ample for a hash-PoW nonce and for the
+// per-block chunk of a multi-block solution (doc sec 2.5); anything larger belongs in a
+// solution transaction, where it is bounded by MAX_SOLUTION_TX_WEIGHT instead.
+static constexpr size_t MAX_COINBASE_SOLUTION_BYTES{100000};
+
+static RPCHelpMan setcoinbasesolution()
+{
+    return RPCHelpMan{
+        "setcoinbasesolution",
+        "\nBitmark: supply a dynamic-algo solution for this node to carry in the COINBASE\n"
+        "of the blocks it assembles for `slot` (doc/dynamic-algo-mining.md sec 2.2).\n"
+        "\nThis is the placement a dynamic miner wants when it controls the node. A\n"
+        "solution published as a TRANSACTION carries no slot marker, so ordinary feerate\n"
+        "selection puts it in whatever block comes next; a block whose slot has no active\n"
+        "algo then consumes it and pays nothing, which with one slot activated is the\n"
+        "usual outcome. A solution in the coinbase cannot be taken by another slot, and\n"
+        "being the block's first transaction it also wins the first-wins rule, so no\n"
+        "solution tx in the mempool can displace it.\n"
+        "\nThe solution is verified against each template as it is built, so a stale one\n"
+        "(the seed moves when the slot produces a block) simply stops being presented and\n"
+        "the node prices the no-solution branch -- it never blocks mining. It stays set\n"
+        "until clearcoinbasesolution or a restart; mining state, not persisted.\n"
+        "\nA pool driving getblocktemplate builds its own coinbase and will NOT reproduce\n"
+        "these outputs; such a pool has to place the solution itself.\n",
+        {
+            {"slot", RPCArg::Type::NUM, RPCArg::Optional::NO, "The mPoW slot this solution is for (0.." + strprintf("%d", NUM_ALGOS - 1) + ")"},
+            {"payout", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The scriptPubKey alpha*r is paid to, in hex. Bound into the solution's seed, so it cannot be changed without invalidating the solution"},
+            {"solution", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The solution bytes fed to verify(), in hex"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::NUM, "slot", "The slot it was set for"},
+                {RPCResult::Type::NUM, "payout_size", "Bytes in the payout scriptPubKey"},
+                {RPCResult::Type::NUM, "solution_size", "Bytes in the solution"},
+                {RPCResult::Type::NUM, "coinbase_outputs", "Coinbase outputs it will occupy (the payout chunk plus the solution in 520-byte pieces)"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("setcoinbasesolution", "0 \"76a914...88ac\" \"4ce9060000000000\"")
+            + HelpExampleRpc("setcoinbasesolution", "0, \"76a914...88ac\", \"4ce9060000000000\"")
+        },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+        {
+            const int slot{request.params[0].getInt<int>()};
+            if (slot < 0 || slot >= NUM_ALGOS) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("slot out of range (0..%d)", NUM_ALGOS - 1));
+            }
+            node::CoinbaseSolution sol;
+            sol.slot = slot;
+            sol.payout = ParseHexV(request.params[1], "payout");
+            sol.bytes = ParseHexV(request.params[2], "solution");
+            if (sol.payout.empty()) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "payout must not be empty (it is solution chunk seq=0)");
+            }
+            // The seq=0 chunk is <slot><payout>, one script push, so the payout has one
+            // byte less room than a full push.
+            if (sol.payout.size() + 1 > MAX_SCRIPT_ELEMENT_SIZE) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf(
+                    "payout must be at most %u bytes (the seq=0 chunk is <slot><payout>, one script push)",
+                    (unsigned)MAX_SCRIPT_ELEMENT_SIZE - 1));
+            }
+            if (sol.bytes.empty()) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "solution must not be empty (an empty solution IS the no-solution branch)");
+            }
+            if (sol.bytes.size() > MAX_COINBASE_SOLUTION_BYTES) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf(
+                    "solution is %u bytes; at most %u fit in a coinbase here. A solution "
+                    "that large belongs in a solution transaction (doc sec 2.1)",
+                    (unsigned)sol.bytes.size(), (unsigned)MAX_COINBASE_SOLUTION_BYTES));
+            }
+            const size_t chunks{(sol.bytes.size() + MAX_SCRIPT_ELEMENT_SIZE - 1) / MAX_SCRIPT_ELEMENT_SIZE};
+
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("slot", slot);
+            result.pushKV("payout_size", (uint64_t)sol.payout.size());
+            result.pushKV("solution_size", (uint64_t)sol.bytes.size());
+            result.pushKV("coinbase_outputs", (uint64_t)(1 + chunks));
+            node::SetCoinbaseSolution(std::move(sol));
+            return result;
+        },
+    };
+}
+
+static RPCHelpMan clearcoinbasesolution()
+{
+    return RPCHelpMan{
+        "clearcoinbasesolution",
+        "\nBitmark: stop carrying a solution in this node's coinbases (see setcoinbasesolution).\n",
+        {},
+        RPCResult{RPCResult::Type::BOOL, "cleared", "Whether a solution had been set"},
+        RPCExamples{HelpExampleCli("clearcoinbasesolution", "") + HelpExampleRpc("clearcoinbasesolution", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+        {
+            const bool had{node::GetCoinbaseSolution().has_value()};
+            node::ClearCoinbaseSolution();
+            return had;
+        },
+    };
+}
+
+static RPCHelpMan getcoinbasesolution()
+{
+    return RPCHelpMan{
+        "getcoinbasesolution",
+        "\nBitmark: the solution this node is carrying in its coinbases, or null (see setcoinbasesolution).\n",
+        {},
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::BOOL, "set", "Whether a coinbase solution is set; the rest is present only when it is"},
+                {RPCResult::Type::NUM, "slot", /*optional=*/true, "The mPoW slot it is for"},
+                {RPCResult::Type::STR_HEX, "payout", /*optional=*/true, "The scriptPubKey alpha*r is paid to"},
+                {RPCResult::Type::STR_HEX, "solution", /*optional=*/true, "The solution bytes"},
+            }
+        },
+        RPCExamples{HelpExampleCli("getcoinbasesolution", "") + HelpExampleRpc("getcoinbasesolution", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+        {
+            const std::optional<node::CoinbaseSolution> sol{node::GetCoinbaseSolution()};
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("set", sol.has_value());
+            if (sol) {
+                result.pushKV("slot", sol->slot);
+                result.pushKV("payout", HexStr(sol->payout));
+                result.pushKV("solution", HexStr(sol->bytes));
+            }
+            return result;
+        },
+    };
+}
+
 // NOTE: Unlike wallet RPC (which use BTC values), mining RPCs follow GBT (BIP 22) in using satoshi amounts
 static RPCHelpMan prioritisetransaction()
 {
@@ -1428,6 +1562,9 @@ void RegisterMiningRPCCommands(CRPCTable& t)
         {"mining", &getmininginfo},
 	{"mining", &getminingalgo},
 	{"mining", &setminingalgo},
+	{"mining", &setcoinbasesolution},
+	{"mining", &clearcoinbasesolution},
+	{"mining", &getcoinbasesolution},
         {"mining", &prioritisetransaction},
         {"mining", &getprioritisedtransactions},
         {"mining", &getblocktemplate},

@@ -30,6 +30,64 @@
 #include <utility>
 
 namespace node {
+
+// Bitmark: the operator-supplied coinbase solution (see CoinbaseSolution in miner.h).
+// Mutable mining state reachable from the RPC thread while a template is being built on
+// another, so it is guarded rather than plain like miningAlgo: a torn read here would put
+// a half-updated solution in a coinbase and price the block against a different one.
+static Mutex g_coinbase_solution_mutex;
+static std::optional<CoinbaseSolution> g_coinbase_solution GUARDED_BY(g_coinbase_solution_mutex);
+
+void SetCoinbaseSolution(CoinbaseSolution sol)
+{
+    LOCK(g_coinbase_solution_mutex);
+    g_coinbase_solution = std::move(sol);
+}
+
+void ClearCoinbaseSolution()
+{
+    LOCK(g_coinbase_solution_mutex);
+    g_coinbase_solution.reset();
+}
+
+std::optional<CoinbaseSolution> GetCoinbaseSolution()
+{
+    LOCK(g_coinbase_solution_mutex);
+    return g_coinbase_solution;
+}
+
+//! The coinbase outputs carrying `sol`: OP_RETURN OP_SOLUTION <seq> <chunk>, with seq=0
+//! the <slot><payout> head and seq=1.. the solution bytes in MAX_SCRIPT_ELEMENT_SIZE
+//! pieces -- exactly the grammar MatchSolution accepts and ExtractBlockSolution
+//! reassembles. CScript's int64_t insertion gives OP_0 for seq 0 and OP_1..OP_16 above
+//! it, which is the minimal encoding NextNum requires.
+static std::vector<CTxOut> CoinbaseSolutionOutputs(const dynamicalgo::BlockSolution& sol)
+{
+    std::vector<CTxOut> outs;
+    const auto emit = [&outs](int64_t seq, const unsigned char* data, size_t len) {
+        CTxOut o;
+        o.nValue = 0;
+        o.scriptPubKey = CScript() << OP_RETURN << OP_SOLUTION << seq
+                                   << std::vector<unsigned char>(data, data + len);
+        outs.push_back(std::move(o));
+    };
+    // seq=0 is <slot><payout>. Tagged even here, where the slot is never in doubt: the
+    // block's own solution has to round-trip through ExtractBlockSolution, which reads the
+    // tag back and would otherwise take the payout's first byte for it.
+    Assume(sol.slot >= 0 && sol.slot < NUM_ALGOS);
+    std::vector<unsigned char> head;
+    head.reserve(1 + sol.payout.size());
+    head.push_back(static_cast<unsigned char>(sol.slot));
+    head.insert(head.end(), sol.payout.begin(), sol.payout.end());
+    emit(0, head.data(), head.size());
+    int64_t seq{1};
+    for (size_t off{0}; off < sol.bytes.size(); off += MAX_SCRIPT_ELEMENT_SIZE, ++seq) {
+        const size_t n{std::min<size_t>(MAX_SCRIPT_ELEMENT_SIZE, sol.bytes.size() - off)};
+        emit(seq, sol.bytes.data() + off, n);
+    }
+    return outs;
+}
+
 int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
 {
     int64_t nOldTime = pblock->nTime;
@@ -229,9 +287,58 @@ void BlockAssembler::resetBlock()
     int nPackagesSelected = 0;
     int nDescendantsUpdated = 0;
     SolutionChoice solution;
+
+    // Bitmark: an operator-supplied solution rides in the COINBASE (doc sec 2.2), the one
+    // placement no other slot's block can consume. Resolved before the mempool pass, and
+    // when it is usable the mempool is not consulted for a solution at all: this one is
+    // vtx[0], so it wins first-wins and any solution tx in the block is ignored unparsed
+    // -- which means those txs need no exclusion and can be mined for their fees.
+    std::vector<CTxOut> coinbase_solution_outs;
+    if (active_branch) {
+        if (const std::optional<CoinbaseSolution> cb{GetCoinbaseSolution()}) {
+            // A solution for another slot could not verify here anyway -- the anchor and
+            // the branch are both this slot's -- so skip it without spending a verifier
+            // run to learn that.
+            if (cb->slot == static_cast<int>(algo)) {
+                dynamicalgo::BlockSolution sol;
+                sol.found = true;
+                sol.source_tx_index = 0; // the coinbase
+                sol.slot = cb->slot;
+                sol.payout = cb->payout;
+                sol.bytes = cb->bytes;
+                AlgoVerifyResult vr;
+                AlgoFailure fail;
+                if (!m_chainstate.RunAlgoVerifyForBlock(pindexPrev, algo, pblock->nBits, sol,
+                                                        *active_branch, vr, fail)) {
+                    throw std::runtime_error(strprintf(
+                        "CreateNewBlock: cannot verify the coinbase solution (%s%s)",
+                        fail.fatal ? "local fault: " : fail.reject_reason + ": ", fail.err));
+                }
+                if (vr.ok && vr.solution_valid) {
+                    solution.have = true;
+                    solution.sol = std::move(sol);
+                    solution.alpha_q32 = vr.alpha_q32;
+                    solution.beta_q32 = vr.beta_q32;
+                    coinbase_solution_outs = CoinbaseSolutionOutputs(solution.sol);
+                } else {
+                    // Not an error: the seed moves with the slot's own chain, so a
+                    // solution goes stale on its own and the operator has no way to know
+                    // exactly when. Price the no-solution branch and say so once per
+                    // template rather than refusing to mine.
+                    LogPrintf("CreateNewBlock(): the coinbase solution for slot %d does "
+                              "not verify against this template (%s); building the "
+                              "no-solution branch\n", cb->slot,
+                              vr.ok ? (vr.out_of_gas ? "out of gas" : "does not meet the target")
+                                    : "verifier fault");
+                }
+            }
+        }
+    }
+    const bool using_coinbase_solution{solution.have};
+
     if (m_mempool) {
         LOCK(m_mempool->cs);
-        if (active_branch) {
+        if (active_branch && !using_coinbase_solution) {
             SelectSolution(*m_mempool, pindexPrev, algo, pblock->nBits, *active_branch, solution);
             // Added before the fee-driven pass so it leads the block and gets first claim
             // on the weight limit. If it cannot be placed, fall back to no solution rather
@@ -249,6 +356,13 @@ void BlockAssembler::resetBlock()
         // collects it), which is why this is the miner's job rather than a relay rule.
         if (!solution.have && dynamic_fork_active) {
             ExcludePotClaims(*m_mempool);
+        }
+        // Unconditional, and deliberately NOT inside the active_branch arm above: a slot
+        // with no active algo is precisely the case that used to consume a solution tx for
+        // its fee and pay nothing, which with one slot activated was the usual fate of a
+        // relayed solution.
+        if (dynamic_fork_active) {
+            ExcludeForeignSlotSolutions(*m_mempool, algo);
         }
         addPackageTxs(*m_mempool, nPackagesSelected, nDescendantsUpdated);
     }
@@ -324,11 +438,20 @@ void BlockAssembler::resetBlock()
         // by unit tests, which never have an active branch. Asserted rather than assumed
         // silently, since the consequence is an invalid block.
         Assume(mpowValue);
+
+        // The solution itself, when this node presents one from the coinbase. 0-value and
+        // OP_RETURN-prefixed, so it never enters the UTXO set and takes no part in the
+        // value accounting below; it must be here for ExtractBlockSolution to read it.
+        for (const CTxOut& o : coinbase_solution_outs) {
+            coinbaseTx.vout.push_back(o);
+        }
+
         dynamicalgo::RewardSplit split;
         if (solution.have) {
-            // SelectSolution already ran verify() on this candidate, so its alpha and beta
-            // are in hand and the split needs no further run -- which matters, because a
-            // run can cost ~38 s (doc sec 8.6, 8.9).
+            // Whichever route produced it -- SelectSolution for a mempool candidate, or
+            // the coinbase-solution block above -- verify() has already run, so its alpha
+            // and beta are in hand and the split needs no further run. That matters,
+            // because a run can cost ~38 s (doc sec 8.6, 8.9).
             split = dynamicalgo::ComputeRewardSplit(coinbase_subsidy, nFees,
                                                     solution.alpha_q32, solution.beta_q32,
                                                     /*solution_valid=*/true);
@@ -574,6 +697,11 @@ void BlockAssembler::SelectSolution(const CTxMemPool& mempool, const CBlockIndex
         // one. So it is not a candidate and needs no exclusion -- it can be mined for its
         // fee like any other transaction.
         if (!sol.found) continue;
+        // Tagged for another slot: discarded HERE, before the feerate sort and before any
+        // of this epoch's verifier budget is spent on it. Without the tag there was
+        // nothing to filter on, so one foreign solution at a high feerate could spend the
+        // single run a slot gets per anchor and leave the genuine one unjudged.
+        if (sol.slot != static_cast<int>(algo)) continue;
         cands.push_back({mempool.mapTx.iterator_to(*it), std::move(sol),
                          it->GetModFeesWithAncestors(), it->GetSizeWithAncestors()});
     }
@@ -643,6 +771,29 @@ void BlockAssembler::SelectSolution(const CTxMemPool& mempool, const CBlockIndex
         // are never the tx consensus reads, and they still pay their fees.)
         for (const CTxMemPool::txiter& it : verified_valid) {
             m_exclude.insert(it->GetSharedTx()->GetHash());
+        }
+    }
+}
+
+void BlockAssembler::ExcludeForeignSlotSolutions(const CTxMemPool& mempool, Algo algo)
+{
+    AssertLockHeld(mempool.cs);
+    for (auto it{mempool.mapTx.begin()}; it != mempool.mapTx.end(); ++it) {
+        const CTransaction& tx{it->GetTx()};
+        if (!dynamicalgo::HasSolutionOutput(tx)) continue; // cheap prefix test first
+        dynamicalgo::BlockSolution sol;
+        std::string why_not;
+        dynamicalgo::ExtractTxSolution(tx, sol, why_not);
+        // A malformed set is not a solution at all (consensus reads none from it), so it
+        // is an ordinary transaction and may be mined for its fee like any other.
+        if (!sol.found) continue;
+        if (sol.slot != static_cast<int>(algo)) {
+            // Tagged for another slot. This block cannot pay for it -- the branch, anchor
+            // and nBits it would be judged against are all this slot's -- so including it
+            // would consume the solver's work for nothing but our fee. Refusing it costs
+            // this template only that fee and leaves the solution available to the slot
+            // that can actually pay, which is the whole point of the tag.
+            m_exclude.insert(tx.GetHash());
         }
     }
 }

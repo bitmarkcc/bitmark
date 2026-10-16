@@ -3,3 +3,10 @@
 *.aot
 aot_harness
 store_harness
+keccak_grind
+
+# This Makefile is HAND-WRITTEN, not generated from a Makefile.am, so it has to be
+# tracked. The root .gitignore excludes `Makefile` everywhere for autotools' sake, and a
+# bare pattern like that matches at every depth; patterns in a deeper .gitignore take
+# precedence, so re-including it here is enough and needs no `git add -f`.
+!Makefile

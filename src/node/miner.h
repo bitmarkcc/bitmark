@@ -48,6 +48,33 @@ static constexpr bool DEFAULT_SIGNAL_ALGO_READINESS{true};
  *  means never mining a solution and always taking the no-solution branch. */
 static constexpr int DEFAULT_MAX_SOLUTION_VERIFY{1};
 
+/** Bitmark: a dynamic-algo solution this node carries in the COINBASE of the blocks it
+ *  assembles for `slot` (doc sec 2.2), instead of taking one from the mempool (sec 2.1).
+ *
+ *  The mempool route cannot target a slot. A solution transaction carries no slot marker,
+ *  so ordinary feerate selection puts it in whatever block comes next, and a block whose
+ *  slot has no active algo consumes it for nothing: ResolveAlgoReward returns early on
+ *  !branch without even parsing the solution, and the solver has paid a fee to hand a
+ *  stranger's block a fee. With one slot of NUM_ALGOS activated that is the usual
+ *  outcome rather than an edge case.
+ *
+ *  A solution in the coinbase cannot be taken by another slot's block, and being vtx[0]
+ *  it also wins the first-wins rule outright (doc sec 2.1quater), so no mempool rival can
+ *  displace it and rival solution txs in the same block are ignored unparsed.
+ *
+ *  Node-global mining state, like the mining algo, so it applies to every template this
+ *  node builds -- -generate, generatetoaddress and generateblock alike. A pool driving
+ *  getblocktemplate builds its OWN coinbase and will not reproduce these outputs; such a
+ *  pool must place the solution itself. Set by the setcoinbasesolution RPC. */
+struct CoinbaseSolution {
+    int slot{-1};                      //!< the mPoW slot this solution is for
+    std::vector<unsigned char> payout; //!< seq=0 chunk: where alpha*r is paid
+    std::vector<unsigned char> bytes;  //!< seq=1.. concatenated: what verify() is fed
+};
+void SetCoinbaseSolution(CoinbaseSolution sol);
+void ClearCoinbaseSolution();
+std::optional<CoinbaseSolution> GetCoinbaseSolution();
+
 struct CBlockTemplate
 {
     CBlock block;
@@ -282,6 +309,11 @@ private:
      *  share, (1 - alpha). A candidate is taken only if that beats T = beta*(1-alpha0),
      *  what this block would keep with no solution at all -- a scale-free comparison, so
      *  it needs no estimate of the block's eventual fees. */
+    /** Bitmark: keep solution txs tagged for a DIFFERENT slot out of this block. Runs for
+     *  every template, including slots with no active algo -- those are exactly the blocks
+     *  that would otherwise swallow a solution and pay nothing for it (doc sec 2.1). */
+    void ExcludeForeignSlotSolutions(const CTxMemPool& mempool, Algo algo)
+        EXCLUSIVE_LOCKS_REQUIRED(mempool.cs);
     void SelectSolution(const CTxMemPool& mempool, const CBlockIndex* prev, Algo algo,
                         uint32_t nbits, const uint256& branch, SolutionChoice& out)
         EXCLUSIVE_LOCKS_REQUIRED(mempool.cs, ::cs_main);

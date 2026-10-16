@@ -18,10 +18,27 @@ class CTransaction;
 // (TxoutType::SOLUTION) in ONE transaction: the FIRST transaction in block order that
 // has any -- the coinbase (sec 2.2) or a dedicated solution tx (sec 2.1). Within it the
 // outputs must run seq = 0..N-1 (contiguous and unique). By the ABI (sec 2.1):
-//   * the seq = 0 chunk IS the payout scriptPubKey (the dynamic miner's payment
-//     target, bound into the solution's seed), and
+//   * the seq = 0 chunk is <slot><payout scriptPubKey>: one byte naming the mPoW slot
+//     this solution is for, then the dynamic miner's payment target (which is what the
+//     seed binds -- the slot byte is NOT hashed, see below), and
 //   * the seq = 1..N-1 chunks concatenated (in seq order) are the solution bytes fed
 //     to verify().
+//
+// WHY THE SLOT IS TAGGED. Nothing else in the transaction says which slot a solution is
+// for, and that is not merely an inefficiency: a solution tx is an ordinary fee-paying
+// transaction, so feerate selection puts it in whatever block comes next, and a block
+// whose slot has no active algo consumes it for NOTHING -- ResolveAlgoReward returns early
+// on !branch without even parsing it. With one slot of NUM_ALGOS activated that is the
+// usual outcome, not an edge case. The tag lets a miner keep such a transaction out of a
+// block that cannot pay for it, and lets SelectSolution discard rivals for other slots
+// before spending any of its per-epoch verifier budget.
+//
+// The tag is ROUTING metadata, not a commitment: `payout` excludes it, so the verify()
+// preimage is unchanged and the seed binds the payment target exactly as before. The slot
+// needs no cryptographic binding because a block's branch, anchor and nBits are all
+// slot-specific already (sec 2.1bis) -- a mis-tagged solution fails wherever it is
+// presented, so mis-tagging gains nothing, and re-tagging someone else's solution only
+// gets the copy filtered while the original stands.
 //
 // EVERY LATER solution-bearing tx is ignored outright -- not parsed, not verified, not
 // an error. Two reasons, and they are the heart of sec 2.1quater:
@@ -49,7 +66,8 @@ namespace dynamicalgo {
 struct BlockSolution {
     bool found{false};                 //!< a well-formed solution was present
     uint32_t source_tx_index{0};       //!< index in block.vtx of the source tx (0 == coinbase)
-    std::vector<unsigned char> payout; //!< seq=0 chunk: the payout scriptPubKey (empty if !found)
+    int slot{-1};                      //!< seq=0 head: the mPoW slot tagged (-1 if !found)
+    std::vector<unsigned char> payout; //!< seq=0 tail: the payout scriptPubKey (empty if !found)
     std::vector<unsigned char> bytes;  //!< seq=1..N-1 concatenated: the solution fed to verify()
 };
 
