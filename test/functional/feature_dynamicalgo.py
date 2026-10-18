@@ -17,7 +17,10 @@ Everything after that is what no other test can see:
     the block valid on the no-solution branch, and the offending tx is still mined, so
     publishing garbage costs its author the fee;
   * first-wins (doc sec 7 step 3) -- with rivals in the mempool, the chosen solution is
-    ordered first and is the one consensus reads.
+    ordered first and is the one consensus reads;
+  * slot routing (doc sec 2.1) -- a solution tx is mined only by the slot its seq=0 tag
+    names, including by a slot with no active algo, which is the block that used to
+    swallow a solution for its fee and pay nothing for it.
 
 The algo module is BUILT HERE rather than taken from contrib/dynamicalgo, whose .wasm
 files are gitignored build products of a wasm toolchain no test machine need have. The
@@ -55,6 +58,10 @@ from test_framework.wallet import MiniWallet, MiniWalletMode
 NUM_ALGOS = 8
 SLOT = 0  # scrypt: the node can mine it quickly, and it is the default -miningalgo
 SHA256D_SLOT = 1  # the one algo the Python framework can solve, so blocks can be hand-built
+# A slot this test never activates, for the case a solution tx used to be swallowed by:
+# a block whose slot has no algo to pay for one. activate_fork already mines every algo,
+# so producing one block of it is no new cost.
+UNACTIVATED_SLOT = 2
 
 OP_SOLUTION = 0xB5
 OP_SOLUTIONPOT = 0xB7
@@ -319,6 +326,59 @@ class DynamicAlgoTest(BitcoinTestFramework):
         tx.vout.append(solution_output(0, bytes([tag]) + payout_spk))
         tx.vout.append(solution_output(1, solution_bytes))
         return tx
+
+    def check_foreign_slot_solutions_excluded(self, payout_spk):
+        """A solution tx must only be mined by the slot its seq=0 tag names.
+
+        Without the tag there was nothing to route on, so a solution tx was an ordinary
+        fee-paying transaction and whichever block came next took it. A block whose slot
+        has no active algo then consumed it for NOTHING -- ResolveAlgoReward returns early
+        on !branch without even parsing the solution -- so with one slot of eight
+        activated, being swallowed by the wrong slot was the usual fate of a relayed
+        solution, with no attacker involved.
+
+        Three cases, in an order that leaves the transaction spendable until the last:
+        another ACTIVE slot refuses it, an UNACTIVATED slot refuses it, and the slot it
+        names accepts it. The middle one is the point: the exclusion has to run for every
+        template, not just those whose slot has a branch, and an exclusion wrongly nested
+        inside the active_branch arm would still pass the first and third cases.
+        """
+        node = self.nodes[0]
+        # Tagged for slot 1, which is activated here, so "wrong slot" is the only reason
+        # any block could have to refuse it. The solution bytes are deliberately junk: a
+        # tag match has to make it a mineable candidate, not a paid one, and that keeps
+        # this independent of grinding a real nonce.
+        foreign = self.solution_tx(b"\x09\x09", payout_spk, Decimal("0.01"),
+                                   slot=SHA256D_SLOT)
+        txid = node.sendrawtransaction(foreign.serialize().hex(), 0)
+        assert txid in node.getrawmempool()
+
+        def mine_one(algo):
+            node.setminingalgo(algo)
+            before = node.getblockcount()
+            self.generate(self.wallet, 1)
+            node.setminingalgo(SLOT)
+            return node.getblock(node.getblockhash(before + 1), 1)["tx"]
+
+        self.log.info("a solution tagged for another slot is not mined by this one")
+        assert txid not in mine_one(SLOT), \
+            "a slot-0 block mined a solution tagged for slot 1"
+        assert txid in node.getrawmempool(), "the excluded solution was dropped, not left"
+
+        self.log.info("nor by a slot with no active algo at all")
+        # UNACTIVATED_SLOT has no branch, so active_branch is None and SelectSolution never
+        # runs -- ExcludeForeignSlotSolutions is the only thing that can keep the tx out.
+        assert_equal(node.getalgoreadiness()["slots"][UNACTIVATED_SLOT]["algo_active"], False)
+        assert txid not in mine_one(UNACTIVATED_SLOT), \
+            "a block with no active algo swallowed a solution it cannot pay for"
+        assert txid in node.getrawmempool()
+
+        self.log.info("and the slot it names does mine it")
+        # The control: without this, a blanket refusal of every solution tx would pass the
+        # two assertions above. Its solution is invalid, so it is mined for its fee on the
+        # no-solution branch -- "judged and no good: mine it for its fee".
+        assert txid in mine_one(SHA256D_SLOT), \
+            "the slot named by the tag refused the solution too"
 
     def submit_sha256d_block(self, mutate):
         """Build, solve and submit a slot-1 (SHA256D) block, mutated by `mutate`.
@@ -725,6 +785,8 @@ class DynamicAlgoTest(BitcoinTestFramework):
         assert raw_txid(claim["hex"]) in node.getrawmempool()
         node.reconsiderblock(claim_block)
         assert_equal(node.gettxout(merged_txid, merged_vout, False), None)
+
+        self.check_foreign_slot_solutions_excluded(payout_spk)
 
         self.log.info("dynamic-algo activation and reward rules OK")
 
