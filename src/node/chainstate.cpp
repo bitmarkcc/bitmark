@@ -70,6 +70,19 @@ static ChainstateLoadResult CompleteChainstateInitialization(
         .memory_only = options.block_tree_db_in_memory,
         .wipe_data = options.reindex});
 
+    // Bitmark: open the dynamic-algo per-block solution-verdict store. Same options as
+    // the activation store: wiped on reindex, since a verdict is meaningless without the
+    // block index that gives it a chain, and it is recomputed in lockstep as blocks
+    // reconnect. A stateful algo reads it through chain.slot_block_solution_valid; see
+    // src/dynamicalgo/verdictdb.h.
+    auto& pverdictdb{chainman.m_blockman.m_verdict_db};
+    pverdictdb.reset();
+    pverdictdb = std::make_unique<dynamicalgo::CVerdictDB>(DBParams{
+        .path = chainman.m_options.datadir / "blocks" / "algoverdict",
+        .cache_bytes = static_cast<size_t>(cache_sizes.block_tree_db),
+        .memory_only = options.block_tree_db_in_memory,
+        .wipe_data = options.reindex});
+
     // Bitmark: open the materialized dynamic-algo module store. NOT under blocks/
     // and NOT wiped on reindex: a module is keyed by its branch content hash, so a
     // rebuilt index cannot invalidate one, and recompiling is expensive. Probe the

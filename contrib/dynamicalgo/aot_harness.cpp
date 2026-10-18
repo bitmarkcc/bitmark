@@ -24,7 +24,10 @@ public:
     uint32_t count{0};
     size_t block_size{200};
     bool fail_read{false};
+    bool fail_verdict{false};   //!< hold no verdict for any block: the cold-store case
+    uint32_t valid_every{1};    //!< every Nth block counts as accepted (0 == none)
     mutable uint32_t reads{0};
+    mutable uint32_t verdict_reads{0};
 
     uint32_t Count() const override { return count; }
     bool Read(uint32_t index, std::vector<unsigned char>& out) const override
@@ -33,6 +36,16 @@ public:
         if (fail_read) return false;
         out.assign(block_size, 0x11);
         if (!out.empty()) out[0] = static_cast<unsigned char>(0xa0 + (index & 0x0f));
+        return true;
+    }
+    bool SolutionValid(uint32_t index, bool& out) const override
+    {
+        ++verdict_reads;
+        // Returning false means "cannot answer", which the bridge turns into
+        // chain_unavailable. Exercisable on purpose: conflating it with "not accepted" is
+        // the one mistake that would silently give a stateful algo a different history.
+        if (fail_verdict) return false;
+        out = valid_every != 0 && (index % valid_every) == 0;
         return true;
     }
 };
@@ -46,7 +59,11 @@ std::vector<unsigned char> ReadFile(const char* path)
 
 int main(int argc, char** argv)
 {
-    if (argc < 2) { std::fprintf(stderr, "usage: %s <module.aot> [nbits_hex] [count] [blksz]\n", argv[0]); return 2; }
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: %s <module.aot> [nbits_hex] [count] [blksz] "
+                             "[failread|failverdict] [valid_every]\n", argv[0]);
+        return 2;
+    }
     const std::vector<unsigned char> mod = ReadFile(argv[1]);
     if (mod.empty()) { std::fprintf(stderr, "cannot read %s\n", argv[1]); return 2; }
 
@@ -55,6 +72,10 @@ int main(int argc, char** argv)
     if (argc > 3) chain.count = (uint32_t)std::strtoul(argv[3], nullptr, 10);
     if (argc > 4) chain.block_size = (size_t)std::strtoul(argv[4], nullptr, 10);
     if (argc > 5 && std::strcmp(argv[5], "failread") == 0) chain.fail_read = true;
+    // No verdict for any block: the cold-store case, which must escalate as
+    // chain_unavailable rather than read as "not accepted".
+    if (argc > 5 && std::strcmp(argv[5], "failverdict") == 0) chain.fail_verdict = true;
+    if (argc > 6) chain.valid_every = (uint32_t)std::strtoul(argv[6], nullptr, 10);
 
     std::vector<unsigned char> anchor(32);
     for (int i = 0; i < 32; i++) anchor[i] = (unsigned char)i;
@@ -70,8 +91,10 @@ int main(int argc, char** argv)
     std::printf("gas_used=%llu bulk_bytes=%llu io_calls=%llu io_bytes=%llu\n",
                 (unsigned long long)r.gas_used, (unsigned long long)r.bulk_bytes,
                 (unsigned long long)r.io_calls, (unsigned long long)r.io_bytes);
-    std::printf("gas_class=%d out_of_gas=%d chain_unavailable=%d host_reads=%u\n",
-                r.gas_class, (int)r.out_of_gas, (int)r.chain_unavailable, chain.reads);
+    std::printf("gas_class=%d out_of_gas=%d chain_unavailable=%d host_reads=%u "
+                "host_verdicts=%u\n",
+                r.gas_class, (int)r.out_of_gas, (int)r.chain_unavailable, chain.reads,
+                chain.verdict_reads);
     if (!r.error.empty()) std::printf("error: %s\n", r.error.c_str());
     return r.ok ? 0 : 1;
 }

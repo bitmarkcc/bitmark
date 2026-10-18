@@ -111,6 +111,42 @@ int32_t bitmark_slot_block_count(wasm_exec_env_t exec_env)
     return static_cast<int32_t>(std::min<uint32_t>(st->chain->Count(), 0x7fffffffu));
 }
 
+//! Host function `chain.slot_block_solution_valid(i32 index) -> i32`: 1 if the slot's
+//! block at `index` carried a solution that verify() ACCEPTED, 0 if it did not (no
+//! solution, malformed, missed the target, trapped, or out of gas -- indistinguishable
+//! in effect, and all meaning "do not fold this record"), or SLOT_BLOCK_NO_BLOCK.
+//!
+//! Charged as an I/O call, at the same rate as slot_block. It is only a small DB read,
+//! but it is callable WITHOUT fetching the block, so leaving it free would hand an algo
+//! an unmetered oracle to probe without bound.
+int32_t bitmark_slot_block_solution_valid(wasm_exec_env_t exec_env, int32_t index_raw)
+{
+    auto* st = static_cast<ExecState*>(wasm_runtime_get_user_data(exec_env));
+    if (st == nullptr || st->chain == nullptr) return SLOT_BLOCK_NO_BLOCK;
+
+    // Charged before the index check, for the same reason slot_block does it: an
+    // out-of-range probe still costs the lookup that discovers it is out of range.
+    st->io_calls += 1;
+    if (!st->uncapped && st->io_calls > dynamicalgo::GAS_IO_CALLS_LIMIT) {
+        TripBudget(exec_env, *st, dynamicalgo::GC_IO_CALLS);
+        return 0; // irrelevant; the trap aborts the call
+    }
+    if (index_raw < 0) return SLOT_BLOCK_NO_BLOCK;
+    const uint32_t index = static_cast<uint32_t>(index_raw);
+    if (index >= st->chain->Count()) return SLOT_BLOCK_NO_BLOCK; // deterministic everywhere
+
+    bool valid{false};
+    if (!st->chain->SolutionValid(index, valid)) {
+        // Consensus says this block is in the window, but this node holds no verdict for
+        // it. NOT answerable as 0 -- see SlotBlockSource::SolutionValid. Same escalation
+        // path as an unreadable block.
+        st->chain_unavailable = true;
+        wasm_runtime_set_exception(wasm_runtime_get_module_inst(exec_env), CHAIN_UNAVAIL_MSG);
+        return 0;
+    }
+    return valid ? 1 : 0;
+}
+
 //! Host function `chain.slot_block(i32 index, i32 ptr, i32 cap) -> i32`: write the
 //! serialized block at `index` (0 == newest) into the module's memory at `ptr`,
 //! returning its size, or a negative SLOT_BLOCK_* code with nothing written.
@@ -288,9 +324,11 @@ bool EnsureWamrReady()
         static NativeSymbol chain_syms[] = {
             {"slot_block_count", reinterpret_cast<void*>(bitmark_slot_block_count), "()i", nullptr},
             {"slot_block", reinterpret_cast<void*>(bitmark_slot_block), "(iii)i", nullptr},
+            {"slot_block_solution_valid",
+             reinterpret_cast<void*>(bitmark_slot_block_solution_valid), "(i)i", nullptr},
         };
         ok = wasm_runtime_register_natives("metering", metering_syms, 1)
-          && wasm_runtime_register_natives("chain", chain_syms, 2);
+          && wasm_runtime_register_natives("chain", chain_syms, 3);
     });
     return ok;
 }

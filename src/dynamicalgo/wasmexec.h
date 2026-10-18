@@ -116,6 +116,20 @@ public:
     //! a LOCAL fault, which the caller must escalate (never treat as invalidity).
     //! `index < Count()` is guaranteed by the bridge.
     virtual bool Read(uint32_t index, std::vector<unsigned char>& out) const = 0;
+
+    //! Was the solution in the slot's block at `index` ACCEPTED -- the conjunction of
+    //! the verdict's `ok` and `solution_valid`? A stateful algo folds only accepted
+    //! records, and fall-through is why that cannot be read out of the block itself: a
+    //! malformed, failing, trapping or out-of-gas solution leaves its block VALID and
+    //! merely unpaid (sec 7 step 4), so a record sitting in a block is no evidence about
+    //! itself.
+    //!
+    //! Returning false means the same thing as Read's false: this node cannot answer,
+    //! which is a LOCAL fault to escalate. It must never be collapsed into `out = false`,
+    //! because "not accepted" and "I cannot answer" differ by an entire chain of history
+    //! -- answering the former would make a node with a cold store fold a different model
+    //! and still agree with itself. `index < Count()` is guaranteed by the bridge.
+    virtual bool SolutionValid(uint32_t index, bool& out) const = 0;
 };
 
 struct AlgoVerifyResult {

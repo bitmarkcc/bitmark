@@ -112,6 +112,46 @@ o=$(./aot_harness chain_probe.aot 1 7 200 failread 2>/dev/null)
 expect "reports chain_unavailable"    "$(field "$o" chain_unavailable)" "1"
 expect "not reported as out-of-gas"   "$(field "$o" out_of_gas)" "0"
 
+echo "== solution verdicts (chain.slot_block_solution_valid) =="
+# NB: the harness parses the mode argument as HEX (it occupies the nbits slot), so
+# modes above 9 are given as a, b, ... -- modes 0-7 read the same in either base.
+# A stateful algo folds only the records that were ACCEPTED. Fall-through means a record
+# in a block proves nothing about itself, so the verdict cannot be read off the chain.
+o=$(./aot_harness chain_probe.aot 8 7 200 - 1 2>/dev/null)
+expect "verdict 1 for an accepted block" "$(field "$o" alpha)" "0x00000001"
+expect "verdict charged 1 call"          "$(field "$o" io_calls)" "1"
+expect "verdict read reached the host"   "$(field "$o" host_verdicts)" "1"
+expect "verdict fetched no block"        "$(field "$o" host_reads)" "0"
+
+o=$(./aot_harness chain_probe.aot 8 7 200 - 0 2>/dev/null)
+expect "verdict 0 when not accepted"     "$(field "$o" alpha)" "0x00000000"
+
+# Past the window: -1, deterministically and everywhere. Distinct from a block that IS in
+# the window but whose verdict this node lacks, which must trap instead (below).
+o=$(./aot_harness chain_probe.aot 9 7 200 - 1 2>/dev/null)
+expect "verdict out of range -> -1"      "$(field "$o" alpha)" "0xffffffff"
+expect "out-of-range verdict charged"    "$(field "$o" io_calls)" "1"
+
+# The shape a stateful algo actually uses: walk the window, count what it would fold.
+o=$(./aot_harness chain_probe.aot a 8 200 - 2 2>/dev/null)   # mode arg is HEX
+expect "scan counts accepted only"       "$(field "$o" alpha)" "0x00000004"
+expect "scan saw the whole window"       "$(field "$o" beta)" "0x00000008"
+expect "scan charged one call per block"  "$(field "$o" io_calls)" "8"
+
+# A missing verdict is a LOCAL fault, exactly like an unreadable block -- NOT an answer of
+# "not accepted". Conflating them would make a node with a cold store fold a shorter
+# history than the network and still agree with itself.
+o=$(./aot_harness chain_probe.aot 8 7 200 failverdict 1 2>/dev/null)
+expect "absent verdict is unavailable"   "$(field "$o" chain_unavailable)" "1"
+expect "absent verdict is not 0"         "$(field "$o" ok)" "0"
+expect "absent verdict not out-of-gas"   "$(field "$o" out_of_gas)" "0"
+
+# Charged like a fetch, so it cannot serve as a free oracle.
+o=$(./aot_harness chain_probe.aot b 7 200 - 1 2>/dev/null)   # mode arg is HEX
+expect "verdict budget trips"            "$(field "$o" out_of_gas)" "1"
+expect "verdict budget class id"         "$(field "$o" gas_class)" "18"
+expect "verdict charged limit+1"         "$(field "$o" io_calls)" "4097"
+
 echo "== materialization pipeline (ModuleStore + wamrc) =="
 store=$(mktemp -d)
 trap 'rm -rf "$store"' EXIT

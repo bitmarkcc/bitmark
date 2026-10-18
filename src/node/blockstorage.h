@@ -11,6 +11,7 @@
 #include <dynamicalgo/activationdb.h>
 #include <dynamicalgo/modulestore.h>
 #include <dynamicalgo/selection.h>
+#include <dynamicalgo/verdictdb.h>
 #include <dynamicalgo/verifycache.h>
 #include <flatfile.h>
 #include <pushcodedb.h>
@@ -300,6 +301,14 @@ public:
     //! synchronously in ConnectBlock/DisconnectBlock and read by the reward path's
     //! GetActiveAlgoBranch. See src/dynamicalgo/activationdb.h.
     std::unique_ptr<dynamicalgo::CActivationDB> m_activation_db GUARDED_BY(::cs_main);
+
+    //! Dynamic-algo per-block solution verdicts (Bitmark). Written in ConnectBlock from
+    //! the verdict the reward path already computed, erased in DisconnectBlock, and read
+    //! only by a verifier module through chain.slot_block_solution_valid -- a STATEFUL
+    //! algo must fold only the records that were accepted, and fall-through means that
+    //! cannot be read off the chain. Derived state: never consulted to decide block
+    //! validity, recomputable by reindex. See src/dynamicalgo/verdictdb.h.
+    std::unique_ptr<dynamicalgo::CVerdictDB> m_verdict_db GUARDED_BY(::cs_main);
 
     //! Materialized dynamic-algo modules (Bitmark). The chain carries a .wasm, the
     //! AOT-only runtime executes a .aot, so this holds the compiled module per

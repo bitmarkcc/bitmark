@@ -18,6 +18,12 @@ extern int chain_slot_block_count(void);
 __attribute__((import_module("chain"), import_name("slot_block")))
 extern int chain_slot_block(int index, void *ptr, int cap);
 
+// 1 if that block's solution was ACCEPTED, 0 if not, -1 for no such block. A stateful
+// algo folds only accepted records: fall-through means a record sitting in a block
+// proves nothing about itself. Charged as an I/O call, exactly like slot_block.
+__attribute__((import_module("chain"), import_name("slot_block_solution_valid")))
+extern int chain_slot_block_solution_valid(int index);
+
 #define BUFSZ (1 << 20) // 1 MiB: >= MAX_BLOCK_SERIALIZED_SIZE, so never -3 by accident
 static u8 buf[BUFSZ];
 
@@ -32,6 +38,10 @@ enum {
     MODE_BURN_CALLS,     // many fetches -> trip GAS_IO_CALLS
     MODE_BURN_BYTES,     // fewer, larger fetches -> trip GAS_IO_BYTES
     MODE_FETCH_LAST,     // alpha <- size of block count-1 (oldest addressable)
+    MODE_VERDICT0,       // alpha <- slot_block_solution_valid(0)
+    MODE_VERDICT_RANGE,  // alpha <- ...(count) -- expect -1, past the window
+    MODE_VERDICT_SCAN,   // alpha <- how many of the window's blocks were accepted
+    MODE_BURN_VERDICTS,  // many verdict reads -> trip GAS_IO_CALLS, like MODE_BURN_CALLS
 };
 
 __attribute__((export_name("verify")))
@@ -90,6 +100,37 @@ int verify(const u8 *anchor_hash,
     case MODE_FETCH_LAST:
         put_u32le(out_ab, (u32)(n > 0 ? chain_slot_block(n - 1, buf, BUFSZ) : -1));
         if (n > 0) put_u32le(out_ab + 4, buf[0]);
+        return 0;
+
+    case MODE_VERDICT0:
+        put_u32le(out_ab, (u32)chain_slot_block_solution_valid(0));
+        return 0;
+
+    case MODE_VERDICT_RANGE:
+        // Past the window: a DETERMINISTIC -1 everywhere, not a trap. Distinct from a
+        // block that is in the window but whose verdict this node lacks, which traps as
+        // chain_unavailable -- the two must never be confused, since one is a property
+        // of the chain and the other of this node's disk.
+        put_u32le(out_ab, (u32)chain_slot_block_solution_valid(n));
+        return 0;
+
+    case MODE_VERDICT_SCAN: {
+        // The shape a stateful algo actually uses: walk the window and count the records
+        // it would fold. Without the verdict it would fold all n.
+        int accepted = 0;
+        for (int i = 0; i < n; i++) {
+            if (chain_slot_block_solution_valid(i) == 1) accepted++;
+        }
+        put_u32le(out_ab, (u32)accepted);
+        put_u32le(out_ab + 4, (u32)n);
+        return 0;
+    }
+
+    case MODE_BURN_VERDICTS:
+        // A verdict read is a small DB lookup but is charged like a fetch, so it cannot
+        // be used as a free oracle. Same hardcoded bound as MODE_BURN_CALLS -- raise it
+        // together with the limits.
+        for (int i = 0; i < 4200; i++) (void)chain_slot_block_solution_valid(0);
         return 0;
 
     default:

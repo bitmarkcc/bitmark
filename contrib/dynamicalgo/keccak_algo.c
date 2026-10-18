@@ -177,6 +177,18 @@ int verify(const u8 *anchor_hash,
 //   __attribute__((import_module("chain"), import_name("slot_block")))
 //   extern int chain_slot_block(int index, void *ptr, int cap);
 //
+//   __attribute__((import_module("chain"), import_name("slot_block_solution_valid")))
+//   extern int chain_slot_block_solution_valid(int index);
+//
+// A STATEFUL algo must call that third one and fold ONLY the records it approves (1).
+// Fall-through is why: a solution that is malformed, misses its target, traps or runs out
+// of gas leaves its block VALID and merely unpaid (sec 7 step 4), so a record sitting in
+// a block is no evidence about itself. Folding an unapproved record would corrupt the
+// state identically on every node -- no split, just the useful work destroyed for the
+// price of one transaction fee. It returns 0 for "not approved" (every one of those cases
+// is the same instruction: skip this record) and -1 for no such block, and it is charged
+// as an I/O call like slot_block, so probing it is not free.
+//
 // Then, with index 0 == the newest slot block below this one:
 //
 //   static u8 blk[MAX_BLOCK_SERIALIZED_SIZE];   // one fetch per block, never -3

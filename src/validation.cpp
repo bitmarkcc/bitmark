@@ -2487,6 +2487,18 @@ DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIn
                 }
             }
         }
+
+        // Drop this block's solution verdict. Keyed by block hash, so a stale entry could
+        // never be mistaken for its replacement's -- this keeps the store proportional to
+        // the active chain rather than to every block ever seen. Erasing an absent key is
+        // not an error, which is what makes this safe for pre-activation blocks.
+        if (m_blockman.m_verdict_db) {
+            if (!m_blockman.m_verdict_db->Erase(pindex->GetBlockHash())
+                || !m_blockman.m_verdict_db->WriteBestBlock(pindex->pprev->GetBlockHash())) {
+                error("DisconnectBlock(): failed to undo the dynamic-algo solution verdict");
+                return DISCONNECT_FAILED;
+            }
+        }
     }
 
     // move best block pointer to prevout block
@@ -3224,6 +3236,16 @@ public:
         VectorWriter{out, 0, TX_NO_WITNESS(block)};
         return true;
     }
+
+    bool SolutionValid(uint32_t index, bool& out) const override
+    {
+        Build();
+        if (index >= m_window.size()) return false;
+        // No store open is the same answer as no entry: this node cannot say, which the
+        // bridge escalates as a local fault rather than folding a different history.
+        if (!m_blockman.m_verdict_db) return false;
+        return m_blockman.m_verdict_db->Read(m_window[index]->GetBlockHash(), out);
+    }
 };
 } // namespace
 
@@ -3474,10 +3496,15 @@ static bool CheckCoinbasePot(const CBlock& block, int block_algo, CAmount requir
 static bool CheckDynamicAlgoReward(Chainstate& chainstate, const CBlock& block,
                                    const CBlockIndex* pindex, CAmount subsidy, CAmount fees,
                                    const std::optional<uint256>& branch, bool pot_claim_seen,
-                                   CAmount& max_coinbase_value, BlockValidationState& state)
+                                   CAmount& max_coinbase_value, bool& solution_valid,
+                                   BlockValidationState& state)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main)
 {
     max_coinbase_value = subsidy + fees; // primitive default (unchanged behavior)
+    // Handed back for the verdict store, which a STATEFUL algo reads to know which of
+    // its slot's records were accepted (dynamicalgo/verdictdb.h). A slot with no active
+    // algo has no solution to accept, so it stays false on the early return below.
+    solution_valid = false;
     if (!branch) {
         // A slot with no active algo: the pre-dynamic rules apply in full, so there is
         // no pot to claim and none to create. A claim is invalid -- there can be no valid
@@ -3516,6 +3543,7 @@ static bool CheckDynamicAlgoReward(Chainstate& chainstate, const CBlock& block,
                              plan.fail.err);
     }
     const bool valid{plan.solution_valid};
+    solution_valid = valid;
     const dynamicalgo::RewardSplit& split{plan.split};
     max_coinbase_value = split.max_coinbase_value;
 
@@ -4016,11 +4044,16 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     // enforced it. The reserve-fee and solution-pot covenants above are pure functions of
     // the transaction and the UTXO set, so those still run; only the one condition that
     // needs the block's own solution verdict (pot_claim_seen) goes unchecked with this.
+    // The verdict for this block, recorded further below for a stateful algo to read back
+    // (dynamicalgo/verdictdb.h). False unless the reward check below says otherwise --
+    // including on the MEMORY_ONLY pass, which does not run that check and so must not
+    // write a verdict either.
+    bool block_solution_valid{false};
     if (dynamic_active && move == ChainMove::ACTIVE_TIP) {
         // Bitmark dynamic-algo reward split (doc sec 4, 7). When the block's slot has an
         // active dynamic algo, this runs verify(), sets blockReward to the dynamic
         // ceiling, and enforces the payout floor; otherwise blockReward is unchanged.
-        if (!CheckDynamicAlgoReward(*this, block, pindex, subsidy, nFees, active_branch, pot_claim_seen, blockReward, state)) {
+        if (!CheckDynamicAlgoReward(*this, block, pindex, subsidy, nFees, active_branch, pot_claim_seen, blockReward, block_solution_valid, state)) {
             return false; // state populated by the helper
         }
     }
@@ -4085,6 +4118,21 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         if (!m_blockman.m_activation_db->ApplyConnect(algo_write)) {
             return FatalError(m_chainman.GetNotifications(), state,
                               "Failed to write the dynamic-algo activation state");
+        }
+    }
+
+    // Bitmark: record this block's solution verdict, so a stateful algo can later tell
+    // which of its slot's records were ACCEPTED -- fall-through means a record in a block
+    // proves nothing about itself (dynamicalgo/verdictdb.h). Written for EVERY block on
+    // the active tip, not only those with a solution: a missing entry has to keep its one
+    // meaning of "this node cannot answer", which the bridge escalates as a local fault
+    // rather than silently folding a shorter history. Gated on ACTIVE_TIP for the same
+    // reason every other side-DB write is -- a MEMORY_ONLY pass must not touch it.
+    if (move == ChainMove::ACTIVE_TIP && m_blockman.m_verdict_db) {
+        if (!m_blockman.m_verdict_db->Write(pindex->GetBlockHash(), block_solution_valid)
+            || !m_blockman.m_verdict_db->WriteBestBlock(pindex->GetBlockHash())) {
+            return FatalError(m_chainman.GetNotifications(), state,
+                              "Failed to write the dynamic-algo solution verdict");
         }
     }
 
