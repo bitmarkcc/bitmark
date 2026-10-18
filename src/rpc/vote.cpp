@@ -435,6 +435,75 @@ static RPCHelpMan createstakevotescript()
     };
 }
 
+static RPCHelpMan getalgoverdict()
+{
+    return RPCHelpMan{
+        "getalgoverdict",
+        "\nWhether a block's dynamic-algo solution was ACCEPTED, as this node recorded it\n"
+        "when the block connected.\n"
+        "\n"
+        "This is the question a STATEFUL algo asks about every block it folds, and it is\n"
+        "not answerable from the block itself. Fall-through means a solution that is\n"
+        "malformed, misses its target, traps or exhausts a gas class leaves its block\n"
+        "perfectly VALID, priced on the no-solution branch -- so a record sitting in a\n"
+        "block is no evidence at all about itself. Nor does the coinbase settle it: an\n"
+        "accepted solution owes floor(alpha*r), which is zero when the algo reports\n"
+        "alpha = 0 or when r = S + F is non-positive, and a miner may pay the payout\n"
+        "script voluntarily out of its own share in any case.\n"
+        "\n"
+        "`recorded` false is a THIRD answer, not a no: this node holds no verdict for the\n"
+        "block. That happens for a block connected before the store existed (an upgrade\n"
+        "without -reindex) or for a block that is not on the active chain. A verifier\n"
+        "module hitting that case gets a fatal chain_unavailable rather than a false,\n"
+        "because reading it as a no would make this node fold a shorter history than the\n"
+        "network and still agree with itself.\n"
+        "\n"
+        "Diagnostics only -- never consulted to decide block validity.\n",
+        {
+            {"blockhash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The block to ask about"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::STR_HEX, "hash", "The block asked about"},
+                {RPCResult::Type::NUM, "height", "Its height"},
+                {RPCResult::Type::NUM, "slot", "The mPoW slot it was mined on"},
+                {RPCResult::Type::STR, "algo", "That slot's primitive algo, by name"},
+                {RPCResult::Type::BOOL, "in_active_chain", "Whether it is on the active chain; a verdict is only kept for blocks that are"},
+                {RPCResult::Type::BOOL, "recorded", "Whether this node holds a verdict for it at all"},
+                {RPCResult::Type::BOOL, "solution_valid", /*optional=*/true, "Present only when recorded: whether the block's solution was accepted"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("getalgoverdict", "\"<blockhash>\"")
+            + HelpExampleRpc("getalgoverdict", "\"<blockhash>\"")
+        },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+        {
+            const uint256 block_hash{ParseHashV(request.params[0], "blockhash")};
+            ChainstateManager& chainman = EnsureAnyChainman(request.context);
+
+            LOCK(cs_main);
+            const CBlockIndex* pindex{chainman.m_blockman.LookupBlockIndex(block_hash)};
+            if (!pindex) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Block not found");
+            }
+            const std::optional<bool> verdict{
+                chainman.ActiveChainstate().GetAlgoSolutionVerdict(block_hash)};
+
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("hash", pindex->GetBlockHash().GetHex());
+            result.pushKV("height", pindex->nHeight);
+            result.pushKV("slot", static_cast<int>(pindex->GetAlgo()));
+            result.pushKV("algo", ToString(pindex->GetAlgo()));
+            result.pushKV("in_active_chain", chainman.ActiveChain().Contains(pindex));
+            result.pushKV("recorded", verdict.has_value());
+            if (verdict) result.pushKV("solution_valid", *verdict);
+            return result;
+        },
+    };
+}
+
 static RPCHelpMan getalgoreadiness()
 {
     return RPCHelpMan{
@@ -733,6 +802,7 @@ void RegisterVoteRPCCommands(CRPCTable& t)
         {"voting", &createstakevotescript},
         {"voting", &getalgovote},
         {"voting", &getalgoreadiness},
+        {"voting", &getalgoverdict},
         {"mining", &createsolutionpotclaim},
         {"mining", &createsolutionpotconsolidate},
     };

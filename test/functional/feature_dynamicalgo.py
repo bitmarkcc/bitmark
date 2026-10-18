@@ -20,7 +20,10 @@ Everything after that is what no other test can see:
     ordered first and is the one consensus reads;
   * slot routing (doc sec 2.1) -- a solution tx is mined only by the slot its seq=0 tag
     names, including by a slot with no active algo, which is the block that used to
-    swallow a solution for its fee and pay nothing for it.
+    swallow a solution for its fee and pay nothing for it;
+  * the per-block solution verdict -- recorded at connect, taken back by a reorg and
+    restored on reconnect, which is what lets a STATEFUL algo fold only the records that
+    were accepted (getalgoverdict reads the same store the chain.* import serves).
 
 The algo module is BUILT HERE rather than taken from contrib/dynamicalgo, whose .wasm
 files are gitignored build products of a wasm toolchain no test machine need have. The
@@ -327,6 +330,50 @@ class DynamicAlgoTest(BitcoinTestFramework):
         tx.vout.append(solution_output(1, solution_bytes))
         return tx
 
+    def check_verdict_recorded(self, solution_block_hash):
+        """The per-block solution verdict is recorded, and a reorg takes it back.
+
+        A stateful algo folds the records its slot's earlier blocks carry, and may fold
+        only the ones that were ACCEPTED. Fall-through is why it cannot work that out for
+        itself: a solution that is malformed, misses its target, traps or runs out of gas
+        leaves its block VALID and merely unpaid, so a record sitting in a block is no
+        evidence about itself. The node records the verdict at connect time and serves it
+        through chain.slot_block_solution_valid; getalgoverdict is the same store, read
+        from outside.
+        """
+        node = self.nodes[0]
+
+        self.log.info("the solution verdict is recorded for the block that carried it")
+        v = node.getalgoverdict(solution_block_hash)
+        assert_equal(v["hash"], solution_block_hash)
+        assert_equal(v["slot"], SLOT)
+        assert v["in_active_chain"]
+        assert v["recorded"], "no verdict was recorded for a solution-bearing block"
+        assert v["solution_valid"], "an accepted solution was recorded as not accepted"
+
+        # The block before it carried no solution, so its verdict is recorded as FALSE
+        # rather than left absent -- absent has to keep its single meaning of "this node
+        # cannot answer", which is a fatal condition for a verifier rather than a no.
+        prev = node.getblockheader(solution_block_hash)["previousblockhash"]
+        v = node.getalgoverdict(prev)
+        assert v["recorded"], "a block with no solution must still be recorded"
+        assert not v["solution_valid"]
+
+        self.log.info("a reorg across it takes the verdict back")
+        # Keyed by block hash, so the entry cannot survive to answer for a replacement at
+        # the same height. Without the DisconnectBlock erase the row would linger; without
+        # hash keying it would be returned for the block that replaces this one.
+        node.invalidateblock(solution_block_hash)
+        v = node.getalgoverdict(solution_block_hash)
+        assert not v["in_active_chain"]
+        assert not v["recorded"], "the verdict survived a reorg that removed its block"
+        node.reconsiderblock(solution_block_hash)
+        v = node.getalgoverdict(solution_block_hash)
+        assert v["recorded"] and v["solution_valid"], \
+            "the verdict did not come back when the block reconnected"
+
+        assert_raises_rpc_error(-5, "Block not found", node.getalgoverdict, "00" * 32)
+
     def check_foreign_slot_solutions_excluded(self, payout_spk):
         """A solution tx must only be mined by the slot its seq=0 tag names.
 
@@ -541,6 +588,8 @@ class DynamicAlgoTest(BitcoinTestFramework):
         outs = self.coinbase_outs()
         assert_equal(self.pot_value(outs), 0)  # nothing withheld when a solution is paid
         assert_equal(sum(v for v, spk in outs if spk == payout_spk.hex()), payout_sat)
+
+        self.check_verdict_recorded(block["hash"])
 
         self.log.info("rejections: a coinbase that ignores its obligations")
         # These need a coinbase this node's miner would never build, and generateblock

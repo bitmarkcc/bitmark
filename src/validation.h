@@ -892,6 +892,15 @@ public:
      *  ConnectBlock handles separately. Intended for the miner and for RPCs. */
     std::optional<uint256> GetActiveAlgoBranch(int slot) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
+    /** Bitmark: the recorded solution verdict for `block_hash` -- true if that block's
+     *  solution was ACCEPTED, false if it was not, and nullopt when this node holds no
+     *  record for it. All three are genuinely different answers: nullopt means "cannot
+     *  say", which a verifier module must escalate rather than read as false (see
+     *  dynamicalgo/verdictdb.h). For RPCs and diagnostics; the consensus path reaches
+     *  the same store through SlotBlockSource instead. */
+    std::optional<bool> GetAlgoSolutionVerdict(const uint256& block_hash)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
     bool ResolveAlgoReward(const CBlockIndex* prev, Algo algo, uint32_t nbits,
                            const dynamicalgo::BlockSolution& sol,
                            CAmount subsidy, CAmount fees,

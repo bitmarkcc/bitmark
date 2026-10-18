@@ -3266,6 +3266,15 @@ std::optional<uint256> Chainstate::GetActiveAlgoBranch(int slot)
     return act.branch;
 }
 
+std::optional<bool> Chainstate::GetAlgoSolutionVerdict(const uint256& block_hash)
+{
+    AssertLockHeld(cs_main);
+    if (!m_blockman.m_verdict_db) return std::nullopt;
+    bool valid{false};
+    if (!m_blockman.m_verdict_db->Read(block_hash, valid)) return std::nullopt;
+    return valid;
+}
+
 const CBlockIndex* AlgoSeedAnchor(const CBlockIndex* prev, Algo algo)
 {
     if (prev && prev->OnFork() && prev->GetAlgo() == algo) return prev;
