@@ -11,6 +11,7 @@
 #include <dynamicalgo/activationdb.h>
 #include <dynamicalgo/modulestore.h>
 #include <dynamicalgo/selection.h>
+#include <dynamicalgo/statedb.h>
 #include <dynamicalgo/verdictdb.h>
 #include <dynamicalgo/verifycache.h>
 #include <flatfile.h>
@@ -309,6 +310,16 @@ public:
     //! cannot be read off the chain. Derived state: never consulted to decide block
     //! validity, recomputable by reindex. See src/dynamicalgo/verdictdb.h.
     std::unique_ptr<dynamicalgo::CVerdictDB> m_verdict_db GUARDED_BY(::cs_main);
+
+    //! Dynamic-algo per-slot persistent state (Bitmark). A stateful algo's state -- 1.076
+    //! GB of folded weights for the LLM algo -- is DERIVED, exactly like the UTXO set:
+    //! reproducible from the chain, never carried by it. Written only on the ConnectBlock
+    //! path (a mempool-time verify() must not mutate consensus state), read by a verifier
+    //! module through its state-read import, and rewound after a reorg by restoring a
+    //! snapshot and replaying forward -- f32 addition is not invertible, so there is no
+    //! undo. Bounded per slot at MAX_ALGO_STATE_BYTES, which is CONSENSUS.
+    //! See src/dynamicalgo/statedb.h.
+    std::unique_ptr<dynamicalgo::CAlgoStateDB> m_algo_state_db GUARDED_BY(::cs_main);
 
     //! Materialized dynamic-algo modules (Bitmark). The chain carries a .wasm, the
     //! AOT-only runtime executes a .aot, so this holds the compiled module per

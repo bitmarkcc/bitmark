@@ -83,6 +83,28 @@ static ChainstateLoadResult CompleteChainstateInitialization(
         .memory_only = options.block_tree_db_in_memory,
         .wipe_data = options.reindex});
 
+    // Bitmark: open the dynamic-algo per-slot state store. Under blocks/ and wiped on
+    // reindex, like the verdict store: the state is a pure function of the accepted
+    // records in the chain, so a rebuilt index must rebuild it in lockstep rather than
+    // inherit bytes folded from a history it no longer has. Recover() first, because an
+    // interrupted commit leaves a slot's state file missing the tail of a block whose
+    // writes were already claimed; see src/dynamicalgo/statedb.h.
+    auto& pstatedb{chainman.m_blockman.m_algo_state_db};
+    pstatedb.reset();
+    pstatedb = std::make_unique<dynamicalgo::CAlgoStateDB>(
+        chainman.m_options.datadir / "blocks" / "algostate",
+        DBParams{.path = chainman.m_options.datadir / "blocks" / "algostate" / "meta",
+                 .cache_bytes = static_cast<size_t>(cache_sizes.block_tree_db),
+                 .memory_only = options.block_tree_db_in_memory,
+                 .wipe_data = options.reindex});
+    {
+        std::string state_err;
+        if (!pstatedb->Recover(state_err)) {
+            return {ChainstateLoadStatus::FAILURE_FATAL,
+                    strprintf(_("Dynamic-algo state store: %s"), state_err)};
+        }
+    }
+
     // Bitmark: open the materialized dynamic-algo module store. NOT under blocks/
     // and NOT wiped on reindex: a module is keyed by its branch content hash, so a
     // rebuilt index cannot invalidate one, and recompiling is expensive. Probe the
