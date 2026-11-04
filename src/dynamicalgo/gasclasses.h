@@ -58,11 +58,15 @@ enum GasClass : int32_t {
     //! above is charged by the HOST, never by instrumented guest code.
     GC_USEGAS_MAX = 18,
 
-    // -- host-charged chain-access budgets (ids 18..19): charged by the exec
-    //    bridge when the module calls a `chain` import (doc sec 8.7). Never
-    //    emitted by usegas, so an instrumented module cannot touch them.
-    GC_IO_CALLS = 18,   //!< one charge per chain.slot_block() fetch
-    GC_IO_BYTES = 19,   //!< block bytes delivered by chain.slot_block()
+    // -- host-charged IO budgets (ids 18..19): charged by the exec bridge whenever
+    //    the module calls a host import that moves bytes, whatever the source --
+    //    blocks, solutions, or the slot's persistent state (dynamicalgo/statedb.h).
+    //    ONE pair of budgets for all host IO on purpose: it is all the node's disk,
+    //    and splitting it per source would let an algo's total IO exceed what any
+    //    single budget admits. Never emitted by usegas, so an instrumented module
+    //    cannot touch them.
+    GC_IO_CALLS = 18,   //!< one charge per host IO call, whatever it reads or writes
+    GC_IO_BYTES = 19,   //!< bytes moved by host IO: blocks, solutions, state
     GC_CLASS_MAX = 20,
 };
 
@@ -117,12 +121,25 @@ static constexpr uint64_t GAS_BULK_LIMIT = 8ull * 1024 * 1024 * 1024;
 //!
 //! BYTES mirrors the memory cap (doc sec 8.5) on the principle that you may read as much
 //! as you could have held. That is what makes a large-state algo possible: the llm.c LoRA
-//! chain's ~1.76 GB of weights can be carried neither by a block (~1 MB) nor re-derived
+//! chain's ~1 GB of weights can be carried neither by a block (~1 MB) nor re-derived
 //! inside verify() (folding every delta since genesis is O(history) in fetches and
-//! compute), but a checkpoint published across ~1760 blocks of one slot IS streamable
-//! here -- folded block by block and discarded as it goes. Nothing mandates streaming:
-//! an algo whose state exceeds linear memory must fold-and-discard, which already follows
-//! from sec 8.5, and one whose state fits may buffer.
+//! compute). Publishing it on chain as a checkpoint was costed and dropped -- at f32 that
+//! is 288 blocks of payload, and since each scoring block re-folds its epoch the epoch
+//! cannot exceed ~20 records, a ~6.5% duty cycle. The state instead lives in the per-slot
+//! store (dynamicalgo/statedb.h) and is streamed through the state import, charged here.
+//!
+//! WHICH MEANS THIS BUDGET, NOT MAX_ALGO_STATE_BYTES, IS WHAT BINDS A READ-MODIFY-WRITE
+//! ALGO. Reads and writes share these 2 GiB, so an algo that reads its whole state and
+//! rewrites all of it is capped at 1 GiB of state -- half the 1.984375 GiB the store
+//! would allow. The trunk fits because its writes are sparse: ~1.076 GB read plus the
+//! ~200 MB a record actually changes is 1.276 GB, 62% of the budget. An algo that
+//! rewrote everything would have to declare a smaller state or fold in more than one
+//! block, and that is the intended pressure -- rewriting a gigabyte per block is 16
+//! minutes of disk the network pays for every participant.
+//!
+//! Nothing mandates streaming: an algo whose state exceeds linear memory must
+//! fold-and-discard, which already follows from sec 8.5, and one whose state fits may
+//! buffer.
 //!
 //! NOTE: these caps still do NOT permit folding the whole accessible window
 //! (MIN_SLOT_BLOCKS_ON_DISK = 32850 blocks) in one call -- 4096 fetches is an eighth of

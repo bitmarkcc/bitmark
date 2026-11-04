@@ -98,6 +98,18 @@
 static constexpr int32_t SLOT_BLOCK_NO_BLOCK = -1;  //!< index >= slot_block_count()
 static constexpr int32_t SLOT_BLOCK_TOO_SMALL = -3; //!< cap < the block's serialized size
 
+//! Codes for the state imports, from the same keyspace and with the same contract: a
+//! recoverable negative return, identical on every node, with nothing written.
+//!
+//! STATE_NO_STATE covers both "this slot declared no state" and "there is no state source
+//! at all" ON PURPOSE. They are the same fact from the module's side -- there is nothing
+//! to read -- and distinguishing them would tell a module something about the NODE rather
+//! than about the chain, which is exactly the kind of local detail a consensus input must
+//! not carry.
+static constexpr int32_t STATE_NO_STATE = -1;    //!< the slot has no state to read
+static constexpr int32_t STATE_OUT_OF_RANGE = -2; //!< the range runs past state_size()
+static constexpr int32_t STATE_TOO_LARGE = -3;   //!< one write exceeds what may be staged
+
 //! The slot's own previous blocks, as seen by a verifier module. Supplied by the
 //! consensus caller; kept abstract so this bridge (which lives in libbitcoinkernel)
 //! does not depend on the block index or block storage.
@@ -130,6 +142,68 @@ public:
     //! -- answering the former would make a node with a cold store fold a different model
     //! and still agree with itself. `index < Count()` is guaranteed by the bridge.
     virtual bool SolutionValid(uint32_t index, bool& out) const = 0;
+
+    //! The ASSEMBLED SOLUTION BYTES of the slot's block at `index` -- what verify() was
+    //! fed for that block, i.e. BlockSolution::bytes. `out` is emptied when the block
+    //! carries no solution or its solution set is malformed; neither is an error, both
+    //! simply mean there is no record there to fold (sec 7 steps 3-4).
+    //!
+    //! WHY THIS EXISTS ALONGSIDE Read(). A stateful algo folds RECORDS, not blocks, and
+    //! Read() hands it a serialized block -- so without this, every such module would
+    //! parse transactions, find OP_SOLUTION outputs and reassemble the seq=1..N-1 payload
+    //! itself, inside consensus, in wasm, once per algo. The node already has exactly one
+    //! implementation of that rule (ExtractBlockSolution); duplicating it per module
+    //! duplicates a consensus rule, and two copies that disagree is a fork. It is also
+    //! much cheaper: a record is ~0.6 MB against a ~1 MB block, and the parse is skipped.
+    //!
+    //! NOT VERDICT-GATED. The bytes come back whether or not the solution was accepted;
+    //! whether to fold them is the separate question SolutionValid() answers. Gating here
+    //! would collapse two distinguishable facts and leave a module unable to tell "no
+    //! record" from "rejected record".
+    //!
+    //! Returning false is the same LOCAL fault as Read()'s false: this node cannot answer
+    //! for a block consensus says is in the window. `index < Count()` is guaranteed by
+    //! the bridge.
+    virtual bool Solution(uint32_t index, std::vector<unsigned char>& out) const = 0;
+};
+
+//! The slot's persistent algo state, as seen by a verifier module (dynamicalgo/statedb.h).
+//!
+//! Supplied separately from SlotBlockSource because it is a different kind of thing: that
+//! is a window onto the chain, this is one mutable object DERIVED from the chain. Kept
+//! abstract for the same reason -- so this bridge, which lives in libbitcoinkernel, does
+//! not depend on the store's implementation.
+//!
+//! READ-ONLY HERE, DELIBERATELY. A module does not write through this interface. It
+//! DESCRIBES its writes, the bridge collects them into AlgoVerifyResult::state_writes,
+//! and only the caller applies them, on the ConnectBlock path. verify() is pure today,
+//! which is what makes it safe to call at mempool time; a write reaching the store from
+//! inside it would let an unconfirmed solution mutate consensus state.
+class SlotStateSource
+{
+public:
+    virtual ~SlotStateSource() = default;
+
+    //! Declared size of this slot's state in bytes, or 0 if the slot has none. Must be a
+    //! function of the chain alone -- it comes from the module's declaration at
+    //! activation -- never of what this node happens to hold on disk.
+    virtual uint64_t Size() const = 0;
+
+    //! Copy the range [offset, offset + out.size()) into `out`. The bridge guarantees the
+    //! range lies within Size() before calling.
+    //!
+    //! Returning false is the same LOCAL fault as the block source's Read(): the range is
+    //! one consensus says exists, so a node that cannot produce it must stop rather than
+    //! hand the module zeros it would fold without knowing.
+    virtual bool Read(uint64_t offset, Span<unsigned char> out) const = 0;
+};
+
+//! One byte range a module asked to have written to its slot's state. Absolute offset and
+//! absolute content, so applying a list twice is applying it once -- which is what lets
+//! the store's redo log be replayed after a crash.
+struct StateWrite {
+    uint64_t offset{0};
+    std::vector<unsigned char> bytes;
 };
 
 struct AlgoVerifyResult {
@@ -140,8 +214,19 @@ struct AlgoVerifyResult {
     uint64_t gas_used{0};       //!< total count-class executions charged (0 if uninstrumented)
     uint64_t class_used[dynamicalgo::GC_COUNT_N]{}; //!< per-count-class executions (index by GasClass 0..14)
     uint64_t bulk_bytes{0};     //!< combined BULK bytes charged (memory+table fill/copy/init/grow)
-    uint64_t io_calls{0};       //!< chain.slot_block() fetches charged
-    uint64_t io_bytes{0};       //!< block bytes delivered by chain.slot_block()
+    uint64_t io_calls{0};       //!< host IO calls charged (blocks, solutions, state)
+    uint64_t io_bytes{0};       //!< bytes moved by host IO (blocks, solutions, state)
+
+    //! Byte ranges the module asked to write to its slot's state, in the order it asked.
+    //! ORDER IS PART OF THE ANSWER: two ranges may overlap, and the later one wins, which
+    //! is the same result a direct sequence of writes would give.
+    //!
+    //! ONLY MEANINGFUL WHEN ok && solution_valid. A module that trapped, ran out of gas or
+    //! returned non-zero produced no accepted record, so its writes describe a state
+    //! transition that did not happen -- the caller must discard them, exactly as it
+    //! discards the solution. Populated regardless so a caller can log what a failed
+    //! module was attempting.
+    std::vector<StateWrite> state_writes;
     int32_t gas_class{-1};      //!< class id that hit its cap (a GasClass), or -1 if none
     bool out_of_gas{false};     //!< execution was aborted by a gas cap
     //! A block inside the consensus window could not be read on THIS node. A local
@@ -161,12 +246,16 @@ struct AlgoVerifyResult {
 //! `chain` supplies the slot's previous blocks for the chain-access imports; a null
 //! source makes slot_block_count() read 0 and every fetch return SLOT_BLOCK_NO_BLOCK
 //! (used by tests and by offline measurement of algos that ignore the chain).
+//! `state` supplies the slot's persistent state; a null source makes state_size() read 0
+//! and every state read return STATE_NO_STATE, so a stateless algo needs no store and a
+//! stateful one fails closed rather than folding an absent state as zeros.
 AlgoVerifyResult RunAlgoVerify(Span<const unsigned char> module_bytes,
                                Span<const unsigned char> anchor_hash,
                                Span<const unsigned char> payout,
                                uint32_t nbits,
                                Span<const unsigned char> solution,
                                const SlotBlockSource* chain = nullptr,
+                               const SlotStateSource* state = nullptr,
                                bool meter_uncapped = false);
 
 #endif // BITCOIN_DYNAMICALGO_WASMEXEC_H

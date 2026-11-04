@@ -3246,6 +3246,60 @@ public:
         if (!m_blockman.m_verdict_db) return false;
         return m_blockman.m_verdict_db->Read(m_window[index]->GetBlockHash(), out);
     }
+
+    bool Solution(uint32_t index, std::vector<unsigned char>& out) const override
+    {
+        Build();
+        out.clear();
+        if (index >= m_window.size()) return false;
+        CBlock block;
+        if (!m_blockman.ReadBlockFromDisk(block, *m_window[index])) return false;
+        // ExtractBlockSolution is THE definition of how a solution is assembled from
+        // OP_SOLUTION outputs, and it is the same call ConnectBlock made when it decided
+        // that block's verdict -- so what a module folds here is byte-for-byte what was
+        // scored then. That identity is the reason this import exists rather than letting
+        // each module parse blocks for itself.
+        //
+        // `found == false` is not a failure: the block carries no solution, or a
+        // malformed set, and either way there is no record to fold. An empty `out` with
+        // true is the right answer, and why_not is for logging only (sec 7 steps 3-4).
+        dynamicalgo::BlockSolution sol;
+        std::string why_not;
+        dynamicalgo::ExtractBlockSolution(block, sol, why_not);
+        if (sol.found) out = std::move(sol.bytes);
+        return true;
+    }
+};
+
+//! The slot's persistent algo state, for the state imports. Read-only, which is the whole
+//! contract: a module describes its writes and ConnectBlock applies them afterwards (see
+//! SlotStateSource), so nothing reachable from verify() can mutate the store.
+class ChainSlotStateSource final : public SlotStateSource
+{
+    node::BlockManager& m_blockman;
+    int m_slot;
+
+public:
+    ChainSlotStateSource(node::BlockManager& blockman, int slot)
+        : m_blockman{blockman}, m_slot{slot} {}
+
+    uint64_t Size() const override
+    {
+        AssertLockHeld(::cs_main);
+        if (!m_blockman.m_algo_state_db) return 0;
+        uint64_t size{0};
+        // A slot that declared no state and a node with no store open are the same answer
+        // from the module's side -- nothing to read. Deliberate; see STATE_NO_STATE.
+        if (!m_blockman.m_algo_state_db->Declared(m_slot, size)) return 0;
+        return size;
+    }
+
+    bool Read(uint64_t offset, Span<unsigned char> out) const override
+    {
+        AssertLockHeld(::cs_main);
+        if (!m_blockman.m_algo_state_db) return false;
+        return m_blockman.m_algo_state_db->ReadSlice(m_slot, offset, out);
+    }
 };
 } // namespace
 
@@ -3370,14 +3424,22 @@ bool Chainstate::RunAlgoVerifyForBlock(const CBlockIndex* prev, Algo algo, uint3
     // needs them (doc sec 3). The slot's previous blocks are not passed in: the module
     // pulls what it needs through the chain.* imports, metered by the I/O budgets.
     const ChainSlotBlockSource slot_blocks{m_blockman, prev, algo};
+    // The state source is read-only here. Any writes the module asks for come back in
+    // out.state_writes and are applied by the caller only once the block connects and only
+    // if the solution was accepted -- this function also runs on the mempool/template
+    // path, where nothing may become durable.
+    // Algo is 0..7 (NUM_ALGOS) with UNKNOWN = -1, so the cast is the slot index. An
+    // UNKNOWN algo fails closed rather than aliasing slot 0: the store range-checks the
+    // slot, so Declared() returns false and the module sees STATE_NO_STATE.
+    const ChainSlotStateSource slot_state{m_blockman, static_cast<int>(algo)};
     out = RunAlgoVerify(module, Span<const unsigned char>{anchor.begin(), anchor.size()},
-                        sol.payout, nbits, sol.bytes, &slot_blocks);
+                        sol.payout, nbits, sol.bytes, &slot_blocks, &slot_state);
     if (out.chain_unavailable) {
         // A block consensus says is inside the window could not be read HERE: local
         // damage, not a property of the block. Same reasoning as an activation-store
         // desync.
         fail.fatal = true;
-        fail.err = "Cannot read a dynamic-algo slot block that must be retained: " + out.error;
+        fail.err = "Cannot read dynamic-algo slot data that must be retained: " + out.error;
         return false;
     }
     // A module that faulted or ran out of gas is NOT reported as a failure here: it is a

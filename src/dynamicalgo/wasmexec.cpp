@@ -60,11 +60,22 @@ struct ExecState {
     bool uncapped{false};
     const SlotBlockSource* chain{nullptr};
     bool chain_unavailable{false};
+
+    const SlotStateSource* state{nullptr};
+    //! Writes the module has asked for, in order. Buffered HOST-side rather than applied:
+    //! nothing durable may happen inside verify(), which is callable at mempool time. The
+    //! total is bounded by the shared IO byte budget, so this cannot grow without limit.
+    std::vector<StateWrite> state_writes{};
+    //! Set when the state source cannot answer for a range consensus says exists. Shares
+    //! the chain_unavailable escalation: both are "this node is broken", not "this block
+    //! is bad", and must become a fatal error rather than a rejection.
+    bool state_unavailable{false};
 };
 
 //! Distinctive trap messages so these cases are recognizable in the result.
 constexpr char OUT_OF_GAS_MSG[] = "dynamic-algo out of gas";
 constexpr char CHAIN_UNAVAIL_MSG[] = "dynamic-algo chain block unavailable";
+constexpr char STATE_UNAVAIL_MSG[] = "dynamic-algo state unavailable";
 
 //! Trap the module, recording which budget tripped.
 void TripBudget(wasm_exec_env_t exec_env, ExecState& st, int32_t cls)
@@ -204,6 +215,195 @@ int32_t bitmark_slot_block(wasm_exec_env_t exec_env, int32_t index_raw, int32_t 
     return static_cast<int32_t>(size);
 }
 
+//! Host function `chain.slot_block_solution(i32 index, i32 ptr, i32 cap) -> i32`: write
+//! the ASSEMBLED SOLUTION of the slot's block at `index` (0 == newest) into the module's
+//! memory at `ptr`, returning its size, or a negative SLOT_BLOCK_* code with nothing
+//! written. A block carrying no solution, or a malformed one, returns 0 -- not an error:
+//! there is simply no record there (sec 7 steps 3-4).
+//!
+//! The point of this over slot_block is that the node owns the one implementation of how
+//! a solution is assembled from OP_SOLUTION outputs; see SlotBlockSource::Solution.
+int32_t bitmark_slot_block_solution(wasm_exec_env_t exec_env, int32_t index_raw,
+                                    int32_t ptr_raw, int32_t cap_raw)
+{
+    auto* st = static_cast<ExecState*>(wasm_runtime_get_user_data(exec_env));
+    if (st == nullptr || st->chain == nullptr) return SLOT_BLOCK_NO_BLOCK;
+
+    // Charged before the index check, as slot_block does: the lookup that discovers an
+    // index is out of range is itself the cost, so charging after would leave probing
+    // free. The extraction also costs MORE than a plain read -- it deserializes the block
+    // and then walks its transactions -- which is the other reason not to make it free.
+    st->io_calls += 1;
+    if (!st->uncapped && st->io_calls > dynamicalgo::GAS_IO_CALLS_LIMIT) {
+        TripBudget(exec_env, *st, dynamicalgo::GC_IO_CALLS);
+        return 0; // irrelevant; the trap aborts the call
+    }
+
+    if (index_raw < 0) return SLOT_BLOCK_NO_BLOCK;
+    const uint32_t index = static_cast<uint32_t>(index_raw);
+    if (index >= st->chain->Count()) return SLOT_BLOCK_NO_BLOCK; // deterministic everywhere
+
+    std::vector<unsigned char> sol;
+    if (!st->chain->Solution(index, sol)) {
+        st->chain_unavailable = true;
+        wasm_runtime_set_exception(wasm_runtime_get_module_inst(exec_env), CHAIN_UNAVAIL_MSG);
+        return 0;
+    }
+
+    const uint64_t size = sol.size();
+    st->io_bytes += size;
+    if (!st->uncapped && st->io_bytes > dynamicalgo::GAS_IO_BYTES_LIMIT) {
+        TripBudget(exec_env, *st, dynamicalgo::GC_IO_BYTES);
+        return 0;
+    }
+    // Charged whether or not it fits, as slot_block does.
+    if (size > static_cast<uint64_t>(static_cast<uint32_t>(cap_raw))) return SLOT_BLOCK_TOO_SMALL;
+    if (size == 0) return 0; // no record here; nothing to write, and ptr may be anything
+
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(exec_env);
+    const uint64_t ptr = static_cast<uint32_t>(ptr_raw);
+    if (!wasm_runtime_validate_app_addr(inst, ptr, size)) return 0;
+    void* native = wasm_runtime_addr_app_to_native(inst, ptr);
+    if (native == nullptr) {
+        wasm_runtime_set_exception(inst, "out of bounds memory access");
+        return 0;
+    }
+    std::memcpy(native, sol.data(), size);
+    return static_cast<int32_t>(size);
+}
+
+//! Host function `chain.state_size() -> i64`: the slot's declared state size, or 0.
+//! Free beyond the guest's own `call`, like slot_block_count: it reads no bytes, and a
+//! module must be able to learn its state's shape before it can budget reads against it.
+//!
+//! i64, not i32: MAX_ALGO_STATE_BYTES is 1.984375 GiB, which does not fit a SIGNED 32-bit
+//! return, and returning a negative size would be worse than returning none.
+int64_t bitmark_state_size(wasm_exec_env_t exec_env)
+{
+    auto* st = static_cast<ExecState*>(wasm_runtime_get_user_data(exec_env));
+    if (st == nullptr || st->state == nullptr) return 0;
+    return static_cast<int64_t>(st->state->Size());
+}
+
+//! Host function `chain.state_read(i64 offset, i32 ptr, i32 len) -> i32`: copy `len`
+//! bytes of the slot's state from `offset` into the module's memory at `ptr`, returning
+//! `len`, or a negative STATE_* code with nothing written.
+//!
+//! THIS IS WHAT REPLACES RE-DERIVING THE STATE. Without it a stateful module rebuilds its
+//! base from the seed on every call -- for the trunk that is 269M parameters through
+//! mt19937 and Box-Muller, measured at 18x the MEM cap by itself, so every verify() would
+//! have run out of gas and every record would have been rejected forever. Reading the
+//! state instead costs IO bytes and a memcpy, and no scalar MEM, FADD or CALL at all.
+int32_t bitmark_state_read(wasm_exec_env_t exec_env, int64_t offset_raw, int32_t ptr_raw,
+                           int32_t len_raw)
+{
+    auto* st = static_cast<ExecState*>(wasm_runtime_get_user_data(exec_env));
+    if (st == nullptr || st->state == nullptr) return STATE_NO_STATE;
+
+    // Charged first, as the chain fetches are: an out-of-range probe costs the check.
+    st->io_calls += 1;
+    if (!st->uncapped && st->io_calls > dynamicalgo::GAS_IO_CALLS_LIMIT) {
+        TripBudget(exec_env, *st, dynamicalgo::GC_IO_CALLS);
+        return 0;
+    }
+
+    const uint64_t size = st->state->Size();
+    if (size == 0) return STATE_NO_STATE;
+    if (offset_raw < 0 || len_raw < 0) return STATE_OUT_OF_RANGE;
+    const uint64_t offset = static_cast<uint64_t>(offset_raw);
+    const uint64_t len = static_cast<uint32_t>(len_raw);
+    // Overflow-safe: offset is checked against size before the subtraction.
+    if (offset > size || len > size - offset) return STATE_OUT_OF_RANGE;
+
+    st->io_bytes += len;
+    if (!st->uncapped && st->io_bytes > dynamicalgo::GAS_IO_BYTES_LIMIT) {
+        TripBudget(exec_env, *st, dynamicalgo::GC_IO_BYTES);
+        return 0;
+    }
+    if (len == 0) return 0;
+
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(exec_env);
+    const uint64_t ptr = static_cast<uint32_t>(ptr_raw);
+    if (!wasm_runtime_validate_app_addr(inst, ptr, len)) return 0;
+    void* native = wasm_runtime_addr_app_to_native(inst, ptr);
+    if (native == nullptr) {
+        wasm_runtime_set_exception(inst, "out of bounds memory access");
+        return 0;
+    }
+    // Read STRAIGHT INTO linear memory: no host-side staging buffer, so streaming a
+    // gigabyte of state costs the node a gigabyte of reads and not a second copy of it.
+    if (!st->state->Read(offset, Span<unsigned char>{static_cast<unsigned char*>(native),
+                                                     static_cast<size_t>(len)})) {
+        // Consensus says this range exists and this node cannot produce it. Same
+        // escalation as an unreadable block: a local fault, never a verdict.
+        st->state_unavailable = true;
+        wasm_runtime_set_exception(inst, STATE_UNAVAIL_MSG);
+        return 0;
+    }
+    return static_cast<int32_t>(len);
+}
+
+//! Host function `chain.state_write(i64 offset, i32 ptr, i32 len) -> i32`: ASK for `len`
+//! bytes at `ptr` to be written to the slot's state at `offset`, returning `len`, or a
+//! negative STATE_* code with nothing staged.
+//!
+//! NOTHING IS WRITTEN HERE, and that is the whole design. The range is copied into
+//! ExecState and handed back in AlgoVerifyResult::state_writes; only the caller applies
+//! it, on the ConnectBlock path, and only when the solution was accepted. verify() is
+//! callable at mempool time, so a write that reached the store from inside it would let an
+//! unconfirmed solution mutate consensus state -- the CheckBlock/ConnectBlock split.
+//!
+//! Charged against the same IO byte budget as reads. That budget therefore bounds
+//! read + write together, which is what makes an algo that rewrites its whole state every
+//! block declare a smaller one; see GAS_IO_BYTES_LIMIT.
+int32_t bitmark_state_write(wasm_exec_env_t exec_env, int64_t offset_raw, int32_t ptr_raw,
+                            int32_t len_raw)
+{
+    auto* st = static_cast<ExecState*>(wasm_runtime_get_user_data(exec_env));
+    if (st == nullptr || st->state == nullptr) return STATE_NO_STATE;
+
+    st->io_calls += 1;
+    if (!st->uncapped && st->io_calls > dynamicalgo::GAS_IO_CALLS_LIMIT) {
+        TripBudget(exec_env, *st, dynamicalgo::GC_IO_CALLS);
+        return 0;
+    }
+
+    const uint64_t size = st->state->Size();
+    if (size == 0) return STATE_NO_STATE;
+    if (offset_raw < 0 || len_raw < 0) return STATE_OUT_OF_RANGE;
+    const uint64_t offset = static_cast<uint64_t>(offset_raw);
+    const uint64_t len = static_cast<uint32_t>(len_raw);
+    if (offset > size || len > size - offset) return STATE_OUT_OF_RANGE;
+
+    st->io_bytes += len;
+    if (!st->uncapped && st->io_bytes > dynamicalgo::GAS_IO_BYTES_LIMIT) {
+        TripBudget(exec_env, *st, dynamicalgo::GC_IO_BYTES);
+        return 0;
+    }
+    if (len == 0) return 0;
+
+    // Under meter_uncapped the byte budget is not enforced, so the staging buffer is the
+    // one thing still bounded: offline measurement must not be able to OOM the node by
+    // asking for more than a state's worth of writes.
+    if (st->uncapped && len > size) return STATE_TOO_LARGE;
+
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(exec_env);
+    const uint64_t ptr = static_cast<uint32_t>(ptr_raw);
+    if (!wasm_runtime_validate_app_addr(inst, ptr, len)) return 0;
+    const void* native = wasm_runtime_addr_app_to_native(inst, ptr);
+    if (native == nullptr) {
+        wasm_runtime_set_exception(inst, "out of bounds memory access");
+        return 0;
+    }
+
+    StateWrite w;
+    w.offset = offset;
+    w.bytes.assign(static_cast<const unsigned char*>(native),
+                   static_cast<const unsigned char*>(native) + len);
+    st->state_writes.push_back(std::move(w));
+    return static_cast<int32_t>(len);
+}
+
 // Custom allocator enforcing WASM_ALLOC_CEILING on ALL WAMR runtime allocations
 // (instance structs, tables, the exec-env stack). Linear memory is mmap'd on a
 // separate path (capped by max_memory_pages), so linear + these two caps sum to
@@ -326,9 +526,16 @@ bool EnsureWamrReady()
             {"slot_block", reinterpret_cast<void*>(bitmark_slot_block), "(iii)i", nullptr},
             {"slot_block_solution_valid",
              reinterpret_cast<void*>(bitmark_slot_block_solution_valid), "(i)i", nullptr},
+            {"slot_block_solution",
+             reinterpret_cast<void*>(bitmark_slot_block_solution), "(iii)i", nullptr},
+            // Algo-state imports. "I" is i64: an offset and a size both need more than a
+            // signed i32 once a state can reach 1.984375 GiB.
+            {"state_size", reinterpret_cast<void*>(bitmark_state_size), "()I", nullptr},
+            {"state_read", reinterpret_cast<void*>(bitmark_state_read), "(Iii)i", nullptr},
+            {"state_write", reinterpret_cast<void*>(bitmark_state_write), "(Iii)i", nullptr},
         };
         ok = wasm_runtime_register_natives("metering", metering_syms, 1)
-          && wasm_runtime_register_natives("chain", chain_syms, 3);
+          && wasm_runtime_register_natives("chain", chain_syms, 7);
     });
     return ok;
 }
@@ -354,6 +561,7 @@ AlgoVerifyResult RunAlgoVerify(Span<const unsigned char> module_bytes,
                                uint32_t nbits,
                                Span<const unsigned char> solution,
                                const SlotBlockSource* chain,
+                               const SlotStateSource* state,
                                bool meter_uncapped)
 {
     AlgoVerifyResult res;
@@ -430,6 +638,7 @@ AlgoVerifyResult RunAlgoVerify(Span<const unsigned char> module_bytes,
     ExecState st{};
     st.uncapped = meter_uncapped;
     st.chain = chain;
+    st.state = state;
     wasm_runtime_set_user_data(g.env, &st);
 
     // verify(prev, payout,payout_len, nbits, nonce,nonce_len, out_ab) -> i32. All
@@ -448,7 +657,13 @@ AlgoVerifyResult RunAlgoVerify(Span<const unsigned char> module_bytes,
     res.io_calls = st.io_calls;
     res.io_bytes = st.io_bytes;
     res.gas_class = st.tripped;
-    res.chain_unavailable = st.chain_unavailable;
+    // A state the node cannot produce escalates exactly as an unreadable block does: both
+    // mean THIS NODE is broken, not that the block is bad, so they share one flag and the
+    // caller's one fatal path. Keeping them separate would invite a caller to handle one
+    // and reject on the other.
+    res.chain_unavailable = st.chain_unavailable || st.state_unavailable;
+    // Moved rather than copied: these can be hundreds of megabytes.
+    res.state_writes = std::move(st.state_writes);
     if (!called) {
         const char* ex = wasm_runtime_get_exception(g.inst);
         res.out_of_gas = (ex != nullptr && std::strstr(ex, OUT_OF_GAS_MSG) != nullptr);
