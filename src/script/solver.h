@@ -35,6 +35,13 @@ enum class TxoutType {
     FEE_VOTE, //!< Bitmark: OP_RETURN OP_VOTE <branch:32> <slot>, a fee-weighted dynamic-algo vote (unspendable)
     STAKE_VOTE, //!< Bitmark: <lock> OP_CSV OP_DROP OP_VOTE <branch:32> OP_DROP <slot> OP_DROP <payout>, a stake-weighted vote (spendable after lock)
     SOLUTION, //!< Bitmark: OP_RETURN OP_SOLUTION <seq> <chunk>, a dynamic-algo solution chunk (unspendable; coinbase or solution-tx)
+    //! Bitmark: OP_RETURN OP_SOLUTIONCOMMIT <hash:32> <payout>, the COMMIT half of
+    //! solution commit-reveal (unspendable). `hash` is the double-SHA256 of the assembled
+    //! solution bytes some later block will reveal; `payout` is the scriptPubKey that must
+    //! be paid when it is. May sit in ANY block of ANY slot -- it is inert data needing no
+    //! verifier run -- which is what gives a miner the whole gap between its slot's blocks
+    //! to get one confirmed. vSolutions = [hash(32), payout].
+    SOLUTIONCOMMIT,
     RESERVEFEE, //!< Bitmark: <algo> <s0> <refund_pkh> OP_RESERVEFEE, a spendable hashrate-contingent reserve-fee covenant output
     //! Bitmark: the per-slot pot holding fees withheld from no-solution blocks, in two forms:
     //!   <algo+1> OP_SOLUTIONPOT     the real pot -- SPENDABLE, carries value;

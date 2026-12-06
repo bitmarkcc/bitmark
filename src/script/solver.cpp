@@ -33,6 +33,7 @@ std::string GetTxnOutputType(TxoutType t)
     case TxoutType::FEE_VOTE: return "fee_vote";
     case TxoutType::STAKE_VOTE: return "stake_vote";
     case TxoutType::SOLUTION: return "solution";
+    case TxoutType::SOLUTIONCOMMIT: return "solutioncommit";
     case TxoutType::SOLUTIONPOT: return "solutionpot";
     case TxoutType::RESERVEFEE: return "reservefee";
     } // no default case, so the compiler can warn about missing cases
@@ -278,6 +279,45 @@ static bool MatchSolution(const CScript& script, std::vector<valtype>& sols)
     return true;
 }
 
+// Bitmark SOLUTIONCOMMIT: OP_RETURN OP_SOLUTIONCOMMIT <hash:32> <payout>, unspendable.
+// The commit half of solution commit-reveal: a dynamic miner publishes this BEFORE
+// revealing its solution, so that whoever later mines the reveal cannot swap in its own
+// payout and claim the dynamic share. Without it a relayed solution tx is a bearer
+// instrument -- the module is handed the payout but need not read it, and the trunk algo
+// does not, so re-wrapping someone else's solution bytes with a different payout produces
+// an identical verdict.
+//
+// WHY THE HASH COVERS THE SOLUTION ALONE, with the payout alongside rather than inside it.
+// Hashing them together looks tidier and is broken: a thief who sees a reveal can publish
+// H(solution || its_own_payout) and present THAT as its commitment, and a verifier
+// checking one combined hash cannot tell which commitment came first for the same
+// SOLUTION. Keyed on the solution alone, the question becomes "what is the earliest
+// committed payout for these bytes", which a later commitment cannot displace.
+//
+// The solution bytes stay OPAQUE: consensus never parses an algo's format, so one rule
+// covers every algo. That is also why the hash is of the WHOLE assembled solution and not
+// of some algo-specific sub-range.
+//
+// vSolutions = [hash(32), payout].
+static bool MatchSolutionCommit(const CScript& script, std::vector<valtype>& sols)
+{
+    sols.clear();
+    CScript::const_iterator it = script.begin();
+    if (!NextOp(script, it, OP_RETURN)) return false;
+    if (!NextOp(script, it, OP_SOLUTIONCOMMIT)) return false;
+    opcodetype opcode; valtype hash;
+    if (!script.GetOp(it, opcode, hash)) return false;            // <hash:32>
+    if (opcode > OP_PUSHDATA4 || hash.size() != 32) return false; // a data push, exactly 32
+    valtype payout;
+    if (!script.GetOp(it, opcode, payout)) return false;          // <payout>
+    if (opcode > OP_PUSHDATA4 || payout.empty()) return false;    // a non-empty data push
+    if (payout.size() > MAX_SCRIPT_ELEMENT_SIZE) return false;
+    if (it != script.end()) return false;
+    sols.push_back(std::move(hash));
+    sols.push_back(std::move(payout));
+    return true;
+}
+
 CScript SolutionPotScript(int algo)
 {
     assert(algo >= 0 && algo < NUM_ALGOS);
@@ -441,6 +481,10 @@ TxoutType Solver(const CScript& scriptPubKey, std::vector<std::vector<unsigned c
     if (MatchSolution(scriptPubKey, params)) {
         vSolutionsRet = std::move(params);
         return TxoutType::SOLUTION;
+    }
+    if (MatchSolutionCommit(scriptPubKey, params)) {
+        vSolutionsRet = std::move(params);
+        return TxoutType::SOLUTIONCOMMIT;
     }
     if (MatchReserveFee(scriptPubKey, params)) {
         vSolutionsRet = std::move(params);

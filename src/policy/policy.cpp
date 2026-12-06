@@ -111,6 +111,22 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
         // transactions can propagate over p2p; each chunk is already capped at 520
         // bytes by Solver(). The per-tx relay cap is MAX_SOLUTION_TX_WEIGHT paired with
         // MAX_SOLUTION_TX_INPUTS, applied in IsStandardTx below.
+    } else if (whichType == TxoutType::SOLUTIONCOMMIT) {
+        // Bitmark: the commit half of solution commit-reveal (unspendable, 0-value).
+        // Standard so a dynamic miner can get one confirmed without mining the block
+        // itself -- which is the entire point of committing, so it MUST relay.
+        //
+        // The payout must itself be a standard type (vSolutions[1]), for the same reason
+        // STAKE_VOTE checks its own: a commitment naming a nonstandard script would bind
+        // a later coinbase to a payment that cannot relay, so the solution could never
+        // be claimed and the commitment is dead weight on the chain.
+        if (vSolutions.size() < 2) return false;
+        std::vector<std::vector<unsigned char>> payout_solutions;
+        const TxoutType payout_type{Solver(CScript(vSolutions[1].begin(), vSolutions[1].end()),
+                                           payout_solutions)};
+        if (payout_type == TxoutType::NONSTANDARD || payout_type == TxoutType::STAKE_VOTE) {
+            return false;
+        }
     } else if (whichType == TxoutType::SOLUTIONPOT) {
         // Bitmark: the per-slot solution pot (doc sec 4.5), in either form -- the
         // valued spendable <algo+1> OP_SOLUTIONPOT, or the 0-value unspendable
@@ -201,6 +217,11 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
             // Bitmark: 0-value unspendable data output; exempt from the dust rule
             // like NULL_DATA, but deliberately NOT counted in nDataOut so a solution
             // spanning many chunks is not rejected by the single-OP_RETURN limit.
+        } else if (whichType == TxoutType::SOLUTIONCOMMIT) {
+            // Bitmark: 0-value unspendable data output, exempt from dust as SOLUTION is.
+            // Also not counted in nDataOut, so one transaction may carry SEVERAL
+            // commitments -- a pool committing for a batch of its own miners should not
+            // need one transaction and one fee per record.
         } else if (whichType == TxoutType::SOLUTIONPOT && txout.scriptPubKey.IsUnspendable()) {
             // Bitmark: the readiness signal (OP_RETURN OP_SOLUTIONPOT) is 0-value and
             // unspendable, so exempt it from the dust rule as NULL_DATA and SOLUTION

@@ -97,6 +97,7 @@ bool ExtractDestination(const CScript& scriptPubKey, CTxDestination& addressRet)
     case TxoutType::FEE_VOTE:
     case TxoutType::STAKE_VOTE:
     case TxoutType::SOLUTION:
+    case TxoutType::SOLUTIONCOMMIT:
     case TxoutType::RESERVEFEE:
     case TxoutType::SOLUTIONPOT:
     case TxoutType::NONSTANDARD:

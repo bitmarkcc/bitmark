@@ -917,6 +917,7 @@ static std::string RecurseImportData(const CScript& script, ImportData& import_d
     case TxoutType::FEE_VOTE:
     case TxoutType::STAKE_VOTE:
     case TxoutType::SOLUTION:
+    case TxoutType::SOLUTIONCOMMIT:
     case TxoutType::RESERVEFEE:
     case TxoutType::SOLUTIONPOT:
     case TxoutType::WITNESS_UNKNOWN:

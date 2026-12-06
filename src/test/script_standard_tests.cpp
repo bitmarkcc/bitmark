@@ -167,6 +167,67 @@ BOOST_AUTO_TEST_CASE(script_standard_Solver_success)
     s << OP_RETURN << OP_PUSHCODE << OP_2 << OP_DUP;
     BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::NONSTANDARD);
 
+    // TxoutType::SOLUTIONCOMMIT (Bitmark): OP_RETURN OP_SOLUTIONCOMMIT <hash:32> <payout>
+    {
+        const std::vector<unsigned char> chash(32, 0xab);
+        CScript payout;
+        payout << OP_DUP << OP_HASH160 << ToByteVector(pubkeys[0].GetID())
+               << OP_EQUALVERIFY << OP_CHECKSIG;
+        const std::vector<unsigned char> pbytes(payout.begin(), payout.end());
+
+        s.clear();
+        s << OP_RETURN << OP_SOLUTIONCOMMIT << chash << pbytes;
+        BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::SOLUTIONCOMMIT);
+        BOOST_CHECK_EQUAL(solutions.size(), 2U);
+        BOOST_CHECK(solutions[0] == chash);
+        BOOST_CHECK(solutions[1] == pbytes);
+
+        // the hash must be EXACTLY 32 bytes: a short or long one is not a match, so a
+        // commitment can never be ambiguous about what it commits to
+        s.clear();
+        s << OP_RETURN << OP_SOLUTIONCOMMIT << std::vector<unsigned char>(31, 0xab) << pbytes;
+        BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::NONSTANDARD);
+        s.clear();
+        s << OP_RETURN << OP_SOLUTIONCOMMIT << std::vector<unsigned char>(33, 0xab) << pbytes;
+        BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::NONSTANDARD);
+
+        // an empty payout is not a match -- a commitment that names no payment target
+        // could never be claimed
+        s.clear();
+        s << OP_RETURN << OP_SOLUTIONCOMMIT << chash << OP_0;
+        BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::NONSTANDARD);
+
+        // missing payout entirely
+        s.clear();
+        s << OP_RETURN << OP_SOLUTIONCOMMIT << chash;
+        BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::NONSTANDARD);
+
+        // trailing data is not a match, so the form is exact and cannot smuggle extras
+        s.clear();
+        s << OP_RETURN << OP_SOLUTIONCOMMIT << chash << pbytes << OP_1;
+        BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::NONSTANDARD);
+
+        // without the leading OP_RETURN it is not a match (and would be spendable)
+        s.clear();
+        s << OP_SOLUTIONCOMMIT << chash << pbytes;
+        BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::NONSTANDARD);
+
+        // a non-push opcode where the hash belongs is not a match
+        s.clear();
+        s << OP_RETURN << OP_SOLUTIONCOMMIT << OP_DUP << pbytes;
+        BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::NONSTANDARD);
+
+        // OP_SOLUTIONCOMMIT aliases OP_NOP9, so the two spellings are byte-identical --
+        // which is what makes this soft-fork safe: an old node sees a NOP inside an
+        // already-unspendable OP_RETURN.
+        CScript canonical;
+        canonical << OP_RETURN << OP_SOLUTIONCOMMIT << chash << pbytes;
+        CScript alias;
+        alias << OP_RETURN << OP_NOP9 << chash << pbytes;
+        BOOST_CHECK(alias == canonical);
+        BOOST_CHECK_EQUAL(Solver(alias, solutions), TxoutType::SOLUTIONCOMMIT);
+    }
+
     // TxoutType::SOLUTION (Bitmark): OP_RETURN OP_SOLUTION <seq> <chunk>
     s.clear();
     std::vector<unsigned char> chunk(64, 0xcd);

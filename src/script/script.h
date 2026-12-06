@@ -208,7 +208,8 @@ enum opcodetype
     OP_NOP7 = OP_RESERVEFEE,
     OP_SOLUTIONPOT = 0xb7, // Bitmark: per-slot pot of fees withheld from no-solution blocks
     OP_NOP8 = OP_SOLUTIONPOT,
-    OP_NOP9 = 0xb8,
+    OP_SOLUTIONCOMMIT = 0xb8, // Bitmark: commit half of solution commit-reveal
+    OP_NOP9 = OP_SOLUTIONCOMMIT,
     OP_NOP10 = 0xb9,
 
     // Opcode added by BIP 342 (Tapscript)

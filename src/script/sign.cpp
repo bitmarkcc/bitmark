@@ -415,6 +415,7 @@ static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator
     case TxoutType::FEE_VOTE:
     case TxoutType::STAKE_VOTE: // spendable, but reclaiming stake needs a manual CSV spend
     case TxoutType::SOLUTION:
+    case TxoutType::SOLUTIONCOMMIT:
     case TxoutType::RESERVEFEE: // spendable covenant; claim/refund/sweep are done manually
     case TxoutType::SOLUTIONPOT:
     case TxoutType::WITNESS_UNKNOWN:

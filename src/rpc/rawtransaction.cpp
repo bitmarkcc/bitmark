@@ -557,6 +557,7 @@ static RPCHelpMan decodescript()
         case TxoutType::FEE_VOTE:
         case TxoutType::STAKE_VOTE:
         case TxoutType::SOLUTION:
+        case TxoutType::SOLUTIONCOMMIT:
         case TxoutType::RESERVEFEE:
         case TxoutType::SOLUTIONPOT:
         case TxoutType::SCRIPTHASH:
@@ -603,6 +604,7 @@ static RPCHelpMan decodescript()
             case TxoutType::FEE_VOTE:
             case TxoutType::STAKE_VOTE:
             case TxoutType::SOLUTION:
+            case TxoutType::SOLUTIONCOMMIT:
             case TxoutType::RESERVEFEE:
             case TxoutType::SOLUTIONPOT:
             case TxoutType::SCRIPTHASH:
