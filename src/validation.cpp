@@ -2488,6 +2488,24 @@ DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIn
             }
         }
 
+        // Drop the commitments this block made. Re-reading them from the block rather
+        // than keeping an undo record is deliberate: the block is already in hand here,
+        // and ExtractBlockCommitments is the SAME function that wrote them, so the two
+        // cannot disagree about which outputs counted. EraseBlock is given the block hash
+        // and refuses to remove an entry some other block wrote at this height.
+        if (m_blockman.m_commit_db) {
+            std::vector<dynamicalgo::BlockCommitment> commits;
+            dynamicalgo::ExtractBlockCommitments(block, commits);
+            std::vector<uint256> hashes;
+            hashes.reserve(commits.size());
+            for (const auto& c : commits) hashes.push_back(c.solution_hash);
+            if (!m_blockman.m_commit_db->EraseBlock(pindex->nHeight, pindex->GetBlockHash(), hashes)
+                || !m_blockman.m_commit_db->WriteBestBlock(pindex->pprev->GetBlockHash())) {
+                error("DisconnectBlock(): failed to undo the dynamic-algo solution commitments");
+                return DISCONNECT_FAILED;
+            }
+        }
+
         // Drop this block's solution verdict. Keyed by block hash, so a stale entry could
         // never be mistaken for its replacement's -- this keeps the store proportional to
         // the active chain rather than to every block ever seen. Erasing an absent key is
@@ -3477,12 +3495,63 @@ bool Chainstate::ResolveAlgoReward(const CBlockIndex* prev, Algo algo, uint32_t 
         return true;
     }
 
+    // ---- commit-reveal (doc sec 2.1, 7; dynamicalgo/commitdb.h) ----------------------
+    //
+    // A relayed solution is otherwise a bearer instrument: the module is handed the payout
+    // and need not read it -- the LLM trunk algo does not -- so re-wrapping someone else's
+    // solution bytes with a different payout yields an identical verdict, and whoever mines
+    // the block takes the dynamic share. The rule:
+    //
+    //     if ANY commitment exists for these solution bytes, the EARLIEST one's payout is
+    //     the one that must be paid; if NONE exists, the reveal stands as it is.
+    //
+    // OPT-IN, NOT MANDATORY, and that is what makes it work for both delivery models. A
+    // self-mining miner embedding its solution in its own coinbase (sec 2.2) is already
+    // unstealable -- nobody can insert into another miner's coinbase, and re-revealing the
+    // bytes later would apply the delta on top of itself -- so it need not commit, and
+    // pays no latency for protection it does not need. A miner RELAYING a solution tx
+    // commits first and is then paid even when someone else mines it, which is what sec 7
+    // promises and what the implementation did not deliver.
+    //
+    // Exempting coinbase reveals INSTEAD of inverting the rule would have reopened the
+    // hole completely: a thief could take a relayed solution, put it in its own coinbase,
+    // and skip the requirement.
+    //
+    // A mismatch is priced EXACTLY as a block carrying no solution -- fall-through, never
+    // invalidity (sec 7 step 4) -- by substituting the empty solution below. Checked BEFORE
+    // the verifier runs, so a wrong payout costs one empty-solution run rather than two.
+    const dynamicalgo::BlockSolution kNoSolution{};
+    const dynamicalgo::BlockSolution* use{&sol};
+    if (sol.found) {
+        if (!m_blockman.m_commit_db) {
+            // Read on the VALIDITY path, unlike the verdict store, so an absent store is
+            // not answerable as "no commitment": that would silently accept a solution the
+            // network binds to someone else. Same escalation as unreadable slot data.
+            out.fail.fatal = true;
+            out.fail.err = "Dynamic-algo solution-commitment store not open";
+            return false;
+        }
+        // Strictly below the revealing block's own height: a commitment in the SAME block
+        // is no commitment, or a thief could commit and reveal together in one block.
+        const int reveal_height{prev ? prev->nHeight + 1 : 0};
+        int commit_height{0};
+        std::vector<unsigned char> committed_payout;
+        if (m_blockman.m_commit_db->FindEarliest(Hash(sol.bytes), reveal_height,
+                                                 commit_height, committed_payout)
+            && committed_payout != sol.payout) {
+            LogPrint(BCLog::VALIDATION,
+                     "dynamic algo: solution is committed at height %d to a different "
+                     "payout; pricing the no-solution branch\n", commit_height);
+            use = &kNoSolution;
+        }
+    }
+
     AlgoVerifyResult vr;
-    if (!RunAlgoVerifyForBlock(prev, algo, nbits, sol, *branch, vr, out.fail)) {
+    if (!RunAlgoVerifyForBlock(prev, algo, nbits, *use, *branch, vr, out.fail)) {
         return false;
     }
 
-    if (!vr.ok && sol.found) {
+    if (!vr.ok && use->found) {
         // The module faulted or exhausted a gas class on THIS block's solution. That is
         // NOT block invalidity (doc sec 7 step 4): the block merely has no valid solution
         // and is priced on the no-solution branch, exactly as if it carried none. Making
@@ -3526,7 +3595,9 @@ bool Chainstate::ResolveAlgoReward(const CBlockIndex* prev, Algo algo, uint32_t 
     }
     // A valid dynamic solution requires both verify()==0 and actual solution outputs. On
     // the fall-through above `vr` is the empty-solution run, whose verify() never returns 0.
-    out.solution_valid = vr.solution_valid && sol.found;
+    // `use` rather than `sol`, so a solution bound by an earlier commitment to a different
+    // payout is not valid here either -- it is priced as a block carrying none.
+    out.solution_valid = vr.solution_valid && use->found;
     out.split = dynamicalgo::ComputeRewardSplit(subsidy, fees, out.alpha_q32, out.beta_q32,
                                                 out.solution_valid);
     return true;
@@ -4204,6 +4275,27 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             || !m_blockman.m_verdict_db->WriteBestBlock(pindex->GetBlockHash())) {
             return FatalError(m_chainman.GetNotifications(), state,
                               "Failed to write the dynamic-algo solution verdict");
+        }
+    }
+
+    // Bitmark: record every solution commitment this block carries, from EVERY
+    // transaction including the coinbase and with no per-block cap (dynamicalgo/
+    // commitdb.h). Unconditional for blocks on the active tip, exactly like the verdict
+    // above: a commitment's whole function is to be found LATER, from a height it cannot
+    // predict, so skipping any block would silently void commitments made in it.
+    //
+    // Most blocks carry none, and WriteBlock on an empty list is a no-op, so this is free
+    // in the common case.
+    if (move == ChainMove::ACTIVE_TIP && m_blockman.m_commit_db) {
+        std::vector<dynamicalgo::BlockCommitment> commits;
+        dynamicalgo::ExtractBlockCommitments(block, commits);
+        std::vector<std::pair<uint256, std::vector<unsigned char>>> to_write;
+        to_write.reserve(commits.size());
+        for (auto& c : commits) to_write.emplace_back(c.solution_hash, std::move(c.payout));
+        if (!m_blockman.m_commit_db->WriteBlock(pindex->nHeight, pindex->GetBlockHash(), to_write)
+            || !m_blockman.m_commit_db->WriteBestBlock(pindex->GetBlockHash())) {
+            return FatalError(m_chainman.GetNotifications(), state,
+                              "Failed to write the dynamic-algo solution commitments");
         }
     }
 

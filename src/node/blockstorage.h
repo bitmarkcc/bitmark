@@ -12,6 +12,7 @@
 #include <dynamicalgo/modulestore.h>
 #include <dynamicalgo/selection.h>
 #include <dynamicalgo/statedb.h>
+#include <dynamicalgo/commitdb.h>
 #include <dynamicalgo/verdictdb.h>
 #include <dynamicalgo/verifycache.h>
 #include <flatfile.h>
@@ -310,6 +311,16 @@ public:
     //! cannot be read off the chain. Derived state: never consulted to decide block
     //! validity, recomputable by reindex. See src/dynamicalgo/verdictdb.h.
     std::unique_ptr<dynamicalgo::CVerdictDB> m_verdict_db GUARDED_BY(::cs_main);
+
+    //! Dynamic-algo solution commitments (Bitmark). The commit half of commit-reveal:
+    //! the earliest commitment for a solution fixes the payout its reveal must pay, which
+    //! is what stops whoever mines a relayed solution from redirecting the dynamic share
+    //! to itself. Written in ConnectBlock from every transaction of the block including
+    //! the coinbase, erased in DisconnectBlock, and -- unlike the verdict store -- READ ON
+    //! THE VALIDITY PATH, because a reveal with no earlier commitment is not an accepted
+    //! solution. Never pruned: a reveal may name a commitment from any earlier height.
+    //! See src/dynamicalgo/commitdb.h.
+    std::unique_ptr<dynamicalgo::CCommitDB> m_commit_db GUARDED_BY(::cs_main);
 
     //! Dynamic-algo per-slot persistent state (Bitmark). A stateful algo's state -- 1.076
     //! GB of folded weights for the LLM algo -- is DERIVED, exactly like the UTXO set:

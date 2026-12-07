@@ -83,6 +83,18 @@ static ChainstateLoadResult CompleteChainstateInitialization(
         .memory_only = options.block_tree_db_in_memory,
         .wipe_data = options.reindex});
 
+    // Bitmark: open the dynamic-algo solution-commitment store. Wiped on reindex like
+    // the verdict store -- a commitment is a position in the chain's ordering, so it is
+    // meaningless without the block index that orders it, and it is recomputed in
+    // lockstep as blocks reconnect. See src/dynamicalgo/commitdb.h.
+    auto& pcommitdb{chainman.m_blockman.m_commit_db};
+    pcommitdb.reset();
+    pcommitdb = std::make_unique<dynamicalgo::CCommitDB>(DBParams{
+        .path = chainman.m_options.datadir / "blocks" / "algocommit",
+        .cache_bytes = static_cast<size_t>(cache_sizes.block_tree_db),
+        .memory_only = options.block_tree_db_in_memory,
+        .wipe_data = options.reindex});
+
     // Bitmark: open the dynamic-algo per-slot state store. Under blocks/ and wiped on
     // reindex, like the verdict store: the state is a pure function of the accepted
     // records in the chain, so a rebuilt index must rebuild it in lockstep rather than

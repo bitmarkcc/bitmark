@@ -124,4 +124,19 @@ bool HasSolutionOutput(const CTransaction& tx)
     return false;
 }
 
+void ExtractBlockCommitments(const CBlock& block, std::vector<BlockCommitment>& out)
+{
+    out.clear();
+    for (const auto& tx : block.vtx) {
+        for (const CTxOut& o : tx->vout) {
+            std::vector<std::vector<unsigned char>> sols;
+            if (Solver(o.scriptPubKey, sols) != TxoutType::SOLUTIONCOMMIT) continue;
+            // MatchSolutionCommit guarantees sols == [hash(32), payout(non-empty)], so
+            // there is nothing left to validate here -- an output is either the exact
+            // form or it was skipped above.
+            out.push_back(BlockCommitment{uint256{sols[0]}, sols[1]});
+        }
+    }
+}
+
 } // namespace dynamicalgo

@@ -5,6 +5,8 @@
 #ifndef BITCOIN_DYNAMICALGO_SOLUTION_H
 #define BITCOIN_DYNAMICALGO_SOLUTION_H
 
+#include <uint256.h>
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -83,6 +85,32 @@ void ExtractBlockSolution(const CBlock& block, BlockSolution& out, std::string& 
 //! on to build -- so the two can never disagree about what verify() is fed.
 //! `source_tx_index` is left 0 and is meaningless here.
 void ExtractTxSolution(const CTransaction& tx, BlockSolution& out, std::string& why_not);
+
+//! One commitment read out of a block: OP_RETURN OP_SOLUTIONCOMMIT <hash:32> <payout>.
+struct BlockCommitment {
+    uint256 solution_hash;             //!< the sha256d of the solution bytes it commits to
+    std::vector<unsigned char> payout; //!< the scriptPubKey that must be paid on reveal
+};
+
+//! Every commitment the block carries, in block order, from EVERY transaction INCLUDING
+//! the coinbase, with no per-block cap.
+//!
+//! WHY THAT IS SAFE where solutions are deliberately narrowed to the first solution-bearing
+//! transaction. That narrowing exists because deciding among rival solutions would mean a
+//! verifier run each, and one run can consume a whole block's gas budget (sec 2.1quater).
+//! A commitment costs no verifier run at all -- it is inert data and one small DB write --
+//! so there is nothing to bound on that axis. Each one still pays its transaction's fee,
+//! and a stored entry is ~61 bytes, so the economics are those of any other OP_RETURN data.
+//!
+//! DUPLICATES ARE NOT FILTERED HERE. Two commitments for the same solution in one block
+//! cannot be ordered against each other, so there is nothing to choose between them; the
+//! store collapses them to one entry at that height. Returning both keeps this function a
+//! faithful reading of the block rather than a policy decision.
+//!
+//! Cannot fail, for the same reason ExtractBlockSolution cannot: a malformed commitment is
+//! simply not a commitment. Solver() rejects anything that is not the exact form, so an
+//! output either yields one or is skipped.
+void ExtractBlockCommitments(const CBlock& block, std::vector<BlockCommitment>& out);
 
 //! Cheap test for "this transaction carries at least one OP_SOLUTION output", for callers
 //! that must classify every transaction they see rather than parse a solution. Matches the

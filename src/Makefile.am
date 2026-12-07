@@ -216,6 +216,7 @@ BITCOIN_CORE_H = \
   deploymentstatus.h \
   dynamicalgo/activation.h \
   dynamicalgo/activationdb.h \
+  dynamicalgo/commitdb.h \
   dynamicalgo/verdictdb.h \
   dynamicalgo/statedb.h \
   dynamicalgo/algovote.h \
@@ -542,6 +543,7 @@ libbitcoin_node_a_SOURCES = \
   txrequest.cpp \
   dynamicalgo/activation.cpp \
   dynamicalgo/activationdb.cpp \
+  dynamicalgo/commitdb.cpp \
   dynamicalgo/verdictdb.cpp \
   dynamicalgo/statedb.cpp \
   dynamicalgo/modulestore.cpp \
@@ -1080,6 +1082,7 @@ libbitcoinkernel_la_SOURCES = \
   deploymentstatus.cpp \
   dynamicalgo/activation.cpp \
   dynamicalgo/activationdb.cpp \
+  dynamicalgo/commitdb.cpp \
   dynamicalgo/verdictdb.cpp \
   dynamicalgo/statedb.cpp \
   dynamicalgo/modulestore.cpp \
