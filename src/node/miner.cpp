@@ -646,6 +646,7 @@ void BlockAssembler::SelectSolution(const CTxMemPool& mempool, const CBlockIndex
                                     Algo algo, uint32_t nbits, const uint256& branch,
                                     SolutionChoice& out)
 {
+    AssertLockHeld(::cs_main);  // the verifier and the commitment store both need it
     AssertLockHeld(mempool.cs);
     // Not `out = SolutionChoice{}`: a default-constructed mempool iterator has no
     // defined value, and copying one is undefined even though nobody reads it while
@@ -702,6 +703,31 @@ void BlockAssembler::SelectSolution(const CTxMemPool& mempool, const CBlockIndex
         // nothing to filter on, so one foreign solution at a high feerate could spend the
         // single run a slot gets per anchor and leave the genuine one unjudged.
         if (sol.slot != static_cast<int>(algo)) continue;
+        // Bound by an EARLIER commitment to a different payout, so consensus reads NO
+        // solution from it (dynamicalgo/commitdb.h). Not a candidate -- exactly like a
+        // malformed set -- and like one it may still be mined for its fee: the chosen
+        // solution goes in first, so it is never the transaction consensus reads, and
+        // with nothing chosen the template already prices the no-solution branch.
+        //
+        // Filtered HERE, before the feerate sort and before any of this epoch's verifier
+        // budget is spent, for the same reason the slot tag is: one such candidate at a
+        // high feerate could otherwise consume the single run a slot gets per anchor and
+        // leave the genuine solution unjudged. A commitment lookup is one DB seek, where
+        // the run it saves is up to ~38 s.
+        //
+        // Shares Chainstate::SolutionCommitmentConflicts with ResolveAlgoReward: a second
+        // copy of that predicate here could disagree with consensus, and this template
+        // would then promise a payment the block does not owe, or refuse one it does.
+        {
+            bool conflicts{false};
+            AlgoFailure cfail;
+            if (!m_chainstate.SolutionCommitmentConflicts(prev, sol, conflicts, cfail)) {
+                throw std::runtime_error(strprintf(
+                    "CreateNewBlock: cannot read solution commitments (%s%s)",
+                    cfail.fatal ? "local fault: " : cfail.reject_reason + ": ", cfail.err));
+            }
+            if (conflicts) continue;
+        }
         cands.push_back({mempool.mapTx.iterator_to(*it), std::move(sol),
                          it->GetModFeesWithAncestors(), it->GetSizeWithAncestors()});
     }

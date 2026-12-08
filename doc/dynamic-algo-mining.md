@@ -148,6 +148,16 @@ changes the seed and the solution no longer verifies). So the author is paid reg
 of who mines it, which makes relay permissionless — no private sale needed, and no
 front-running risk. The relay fee lands in `nFees` and the coinbase claims it.
 
+**That holds only for an algo whose `verify()` actually reads the payout**, and consensus
+cannot compel one to: it passes the payout bytes in and has no way to require the verdict
+to depend on them. The LLM trunk algo deliberately does not, because a trained weight
+delta is not an answer to a challenge and re-rolling a seed leaves it just as valuable. For
+that class of algo an uncommitted relayed solution is a bearer instrument — anyone may
+re-wrap the bytes with their own payout for the price of one input and a fee.
+§2.1quinquies closes this with an optional commitment published before the reveal, and
+once such commitments exist, relaying *without* one is strictly worse than bearer
+semantics: commit first, then reveal.
+
 Enabling this is purely **policy/mempool work, not consensus** (§9): relax standardness
 so a tx may carry multiple `OP_RETURN OP_SOLUTION` outputs, and add a per-tx relay-size
 cap (a policy limit, distinct from any consensus rule). Out-of-band hand-off (a dynamic
@@ -337,6 +347,127 @@ solution pays for that mistake out of its own reward, not the chain's.
 `submitsolution` (§9) remains available for a dynamic miner who would rather not pay
 relay fees at all, or wants a private arrangement with a pool — but it is a convenience,
 not a defence.
+
+### 2.1quinquies Solution commitments (commit–reveal)
+**What seed binding does not cover.** §2.1 justifies permissionless relay by seed
+binding: `seed = Hash256(payout ‖ anchor_hash)`, so rewriting the payout changes the seed
+and the solution stops verifying. That argument is exactly as strong as the *algo's* use
+of the payout, and consensus cannot make it stronger — it hands `verify()` the payout
+bytes and has no way to require that the verdict depend on them. An algo that ignores them
+leaves every relayed solution a bearer instrument: re-wrap the same bytes with a different
+payout and the verdict is bit-identical.
+
+The LLM trunk algo ignores them (`(void)payout`), and not by oversight. Seed binding works
+when a solution is an **answer to a challenge** — re-roll the challenge and the answer is
+worthless, so it is only valuable to whoever the challenge was issued to. A trained weight
+delta is not an answer to a challenge; it is a generally better model. It is scored by
+held-out loss on a window selected by the record's own delta bytes (so the window cannot
+be targeted), and it improves that loss on 73% of windows; re-rolling a seed leaves it
+just as good. Binding it would mean searching per-payout for a result that is
+payout-independent on its face.
+
+So for that whole class of algo — the class this mechanism exists for — theft costs one
+funding input and a fee, and pays `α·r`.
+
+**The commitment output.** An optional extra output type, standard and relayable:
+```
+OP_RETURN OP_SOLUTIONCOMMIT <solution_hash:32> <payout>
+```
+`solution_hash` is `SHA256d(solution bytes)` — the `seq = 1..N-1` concatenation, the same
+bytes `verify()` is fed, NOT including the `seq = 0` `<slot><payout>` head. 0-value,
+unspendable, no UTXO, dust-exempt, and like `OP_SOLUTION` not counted toward the
+single-`OP_RETURN` limit, so one transaction may carry many — a pool committing for a
+batch of its own miners. ~61 bytes each. It may appear in any transaction of any block,
+including a coinbase, and in a block of any slot: it is not itself a solution and the
+rule below does not care where it was published.
+
+**The rule.** The **earliest** commitment naming a given `solution_hash`, confirmed at a
+height **strictly below** the reveal's, fixes the payout that solution is worth. If one
+exists and the reveal names a different payout, consensus reads **no solution** from that
+block — the ordinary step-3 fall-through (§7), never invalidity. If no commitment exists,
+the reveal stands exactly as §2.1 describes.
+
+Three consequences, in order of importance:
+- **A thief cannot displace a commitment.** Seeing a reveal, a thief may of course publish
+  its own commitment, but it is necessarily later, and later loses. Hence *earliest*
+  rather than, say, *most recent* or *any*.
+- **Same-block does not count.** Were a commitment in the reveal's own block admissible, a
+  thief could watch the mempool and mine commitment and re-wrapped reveal together. Hence
+  *strictly below*.
+- **Opt-in, not mandatory.** A reveal with no commitment is still payable. Requiring one
+  would tax two cases that need no protection: the coinbase form (§2.2), which cannot be
+  stolen because taking it means discarding the block it is in, and any algo that does
+  bind the payout into its own verdict. It also keeps the addition in the safe direction —
+  a commitment can only ever *remove* a payment the chain would otherwise make, never add
+  one, which is what makes it soft-fork-shaped like everything else here.
+
+**Commit FIRST, then relay — and why relaying without committing is now worse than
+before.** The rule cuts both ways, and the asymmetry is the whole operational point. A
+thief who learns the solution bytes *before any commitment exists* can commit to its own
+payout at height `h`, and then:
+- the honest reveal at any height `> h` conflicts with that commitment, so it pays nobody;
+- the thief re-wraps the same bytes with its own payout, matching its own earlier
+  commitment, and is paid.
+
+Under bare bearer semantics the same theft was a fee race the original could win, since
+whichever copy is mined first becomes the block's solution (§7 step 3). With commitments
+in existence an uncommitted reveal is strictly worse off: it hands a thief an
+*exclusive* right to that solution. So the sequence is not advisory.
+
+What closes it is that a commitment is over bytes only the solver has. Commit before the
+solution bytes exist anywhere else, and no earlier commitment can exist, because nobody
+else can compute `solution_hash`. The cost is one confirmation of delay inside the
+solution's ~16-minute anchor epoch (§2.1bis) — the commitment can ride in a block of any
+slot, so this is one chain-wide block interval, not one of the slot's. Reveal only once
+it is in. If the commitment is not getting mined, do not reveal; the solution keeps its
+value until the epoch turns, and nothing has been disclosed.
+
+`createsolutioncommitment "<solution hex>" "<address>"` returns the output's scriptPubKey
+and the solution hash it commits to; fund it into a raw transaction like any other output.
+Operator-driven rather than automatic, for the same reason the vote scripts are: the node
+does not hold the solver's keys and should not be deciding on its own behalf who a
+solution pays.
+
+**Residual exposure: bytes disclosed before a commitment, by something other than a
+reveal.** The one case the rule cannot repair is a solution whose bytes become public
+while uncommitted and still inside their epoch — in practice a coinbase reveal (§2.2)
+whose block is then reorged out. The bytes are public, no commitment exists, and a thief
+committing now is earliest; the original's re-reveal then falls through and the thief
+holds the exclusive right for the rest of the epoch. The window is narrow (a reorg, plus
+the thief's commitment confirming, both inside what remains of ~16 minutes) and the loss
+is one block's `α·r`, but it is real. A pool that mines its own solutions can avoid it
+entirely by committing in an earlier block it mines before revealing in a later one.
+
+**Why the hash is over the solution bytes.** Not over the deltas or any algo-internal
+structure, because consensus does not know an algo's internal structure and the rule must
+hold for every algo a branch can ever contain. Not over the txid either: txids are
+malleable, so the same solution re-wrapped under a new funding input is a new txid for
+free — the same reason the `verify()` cache is content-keyed (§2.1quater rule 2) — and a
+txid-keyed commitment would protect nothing.
+
+**Why the payout is published in the clear.** Committing to `H(solution ‖ payout)` would
+hide it, and would also destroy the rule: a thief's commitment would simply fail to match,
+so a lookup could only ever confirm the payout presented, never discover that some
+*earlier* commitment named a different one. Bearer semantics would return intact. The
+rule needs `solution_hash` as a lookup key and the payout readable beside it. What this
+leaks, one block early, is that someone holds a solution with hash `X` and expects payment
+at `Y` — not the solution bytes, and not anything a competitor can act on.
+
+**Where it is enforced, and what it costs.** The lookup is one seek in a small mandatory
+store (`blocks/algocommit`, `dynamicalgo::CCommitDB`), keyed `(solution_hash, height)`
+with the height big-endian so "earliest" is a seek rather than a scan over a solution's
+commitments. Written on connect, erased on disconnect, never pruned — a reveal may name a
+commitment from any earlier height, and historical blocks must stay checkable on reindex.
+Not in `src/index/`: those are optional, and a consensus rule may never depend on whether
+an operator enabled an index.
+
+The miner applies the identical predicate
+(`Chainstate::SolutionCommitmentConflicts`, shared with `ResolveAlgoReward` precisely so
+the two cannot disagree) in `SelectSolution`, alongside the slot-tag filter and for the
+same reason: a conflicting candidate is discarded before the feerate sort and before any
+of the epoch's `verify()` budget is spent on it, so it cannot consume a run the genuine
+solution needs (§2.1quater rule 1). Like any other losing candidate it may still be mined
+for its fee.
 
 ### 2.2 Alternative: solution in the coinbase
 The separate solution tx (§2.1) is the form that makes standard GBT pool integration
@@ -1212,6 +1343,16 @@ the parent chain per `dynamic-algo-voting.md`, so a block can't self-activate):
    tag is NOT checked against the block's own slot here: a wrong tag needs no rule,
    because the branch and anchor it would be verified against are the block's slot's and
    it simply fails. The tag is for the MINER's routing (§2.1, §6bis).
+
+   Then **the commitment check** (§2.1quinquies): look up the earliest commitment for
+   `SHA256d(solution bytes)` at a height strictly below this block's. If one exists and
+   names a payout other than the `seq = 0` one, this block **has no solution** — the same
+   fall-through as a malformed set, and for the same reason it is not invalidity: the
+   solution bytes are attacker-supplied, so any harsher treatment would let a re-wrapped
+   copy mined ahead of the real one cut what the block pays its own miner. With no
+   commitment, or one naming the same payout, the solution stands. Being a lookup on the
+   *parent* chain this cannot be influenced by the block under evaluation, and it is
+   evaluated BEFORE step 4 so a conflicting solution never costs a `verify()` run.
 4. **Execute.** Load the slot's materialized algo module; run
    `verify(anchor_hash, payout, nbits, solution, out_ab)` under the gas/memory/I-O
    limits (§8), with the slot's previous blocks served through the `chain.*` imports
@@ -1872,6 +2013,35 @@ make a node recompute. `chain_unavailable` is the sole exclusion.
     is ~1.5 s. Also untested end-to-end: no test activates an algo yet, so the selection
     path has only unit coverage of its parts
     (`feature_solutionpot.py` Layer B is where this gets exercised).
+- **Commit–reveal for relayed solutions (§2.1quinquies): IMPLEMENTED.**
+  `OP_SOLUTIONCOMMIT` (`OP_NOP9`, 0xb8) with `TxoutType::SOLUTIONCOMMIT` and its matcher
+  (`script/solver.cpp`), standardness and the dust/`nDataOut` exemptions
+  (`policy/policy.cpp`), extraction over every transaction including the coinbase and with
+  no per-block cap (`dynamicalgo::ExtractBlockCommitments`), the store
+  (`dynamicalgo::CCommitDB` at `blocks/algocommit`, connected and disconnected with the
+  block), the consensus predicate `Chainstate::SolutionCommitmentConflicts` shared by
+  `ResolveAlgoReward` and the miner's `SelectSolution` filter, and
+  `createsolutioncommitment` to build the output. Unit coverage in
+  `dynamicalgo_commitdb_tests.cpp` — earliest-wins, strictly-below, no bleed between
+  solutions, disconnect promotion, big-endian height ordering.
+  What the spec work settled:
+  - seed binding is a property of the ALGO, not of consensus, and the algos this mechanism
+    exists for cannot have it: a weight delta is not an answer to a challenge
+    (§2.1quinquies);
+  - the commitment is over `SHA256d(solution bytes)` — algo-independent and
+    txid-independent — with the payout in the clear, because hiding it would make
+    "earliest commitment" unanswerable and restore bearer semantics;
+  - earliest wins, strictly below the reveal, and opt-in: a missing commitment is
+    fall-through, never invalidity, so the coinbase form and payout-binding algos pay
+    nothing for it;
+  - *consequence worth repeating:* once commitments exist, revealing without one is
+    strictly worse than bearer semantics — it hands a thief an exclusive right to the
+    solution. Miner-facing documentation and any solver tooling must present commit-then-
+    reveal as the only sequence.
+  - *Open:* the residual case of bytes disclosed uncommitted by something other than a
+    reveal (a reorged-out coinbase reveal, §2.1quinquies); and end-to-end coverage, which
+    waits on the same thing solution selection does — no functional test activates an algo
+    yet.
 - **Pre-compiling during the 720-block notice: CONSIDERED, REJECTED (2026-10-06).** The
   delay looks like free lead time to materialize the winning branch before it is needed,
   rather than letting `ModuleStore::GetOrCompile` do it on FIRST USE -- which lands the

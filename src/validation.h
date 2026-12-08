@@ -922,6 +922,23 @@ public:
      *  a failed compile, an unreadable slot block. A module that faults or runs out of gas
      *  is NOT a local fault -- it comes back true with `out.ok == false`, which the caller
      *  interprets (consensus rejects the block; the miner drops the candidate). */
+    //! Bitmark: is `sol` bound by an EARLIER commitment to a different payout? When it
+    //! is, consensus reads no solution from it (dynamicalgo/commitdb.h).
+    //!
+    //! ONE implementation on purpose, shared by ResolveAlgoReward and the miner's
+    //! candidate filter. This is a consensus predicate, and a second copy that could
+    //! disagree with the first is a fork -- the same reasoning that keeps OP_SOLUTION
+    //! assembly in ExtractBlockSolution rather than in each verifier module.
+    //!
+    //! Returns false with `fail` populated when the store cannot answer; an unopened or
+    //! damaged store must NOT be reported as "no conflict", or a node would quietly
+    //! accept a solution the network binds to someone else. `prev` may be null (no
+    //! earlier height exists, so nothing can bind).
+    bool SolutionCommitmentConflicts(const CBlockIndex* prev,
+                                     const dynamicalgo::BlockSolution& sol,
+                                     bool& conflicts, AlgoFailure& fail) const
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
     bool RunAlgoVerifyForBlock(const CBlockIndex* prev, Algo algo, uint32_t nbits,
                                const dynamicalgo::BlockSolution& sol,
                                const uint256& branch,

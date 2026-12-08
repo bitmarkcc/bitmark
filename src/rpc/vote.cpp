@@ -8,6 +8,7 @@
 #include <dynamicalgo/algovote.h>
 #include <consensus/amount.h>
 #include <core_io.h>
+#include <hash.h>
 #include <key_io.h>
 #include <node/blockstorage.h>
 #include <policy/policy.h>
@@ -671,6 +672,74 @@ static CAmount BuildPotSpendInputs(const UniValue& inputs, ChainstateManager& ch
     return total;
 }
 
+//! The commit half of commit-reveal (dynamicalgo/commitdb.h). A relayed solution is
+//! otherwise a bearer instrument: the verifier need not read the payout, so anyone who
+//! sees the reveal can re-wrap the same bytes with their own payout and take the dynamic
+//! share. Publishing this output FIRST fixes who gets paid.
+static RPCHelpMan createsolutioncommitment()
+{
+    return RPCHelpMan{
+        "createsolutioncommitment",
+        "\nBuild a SOLUTIONCOMMIT output scriptPubKey (OP_RETURN OP_SOLUTIONCOMMIT\n"
+        "<solution hash> <payout>) and return its hex. Drop it into a raw transaction\n"
+        "output; it is unspendable and does not need to hold value.\n"
+        "\nThe earliest commitment for a given solution, confirmed at a height STRICTLY\n"
+        "BELOW the block that reveals it, fixes the payout that block's coinbase must pay\n"
+        "for the dynamic share. So publish and confirm this before broadcasting the\n"
+        "solution itself: a commitment in the same block as its reveal does not count,\n"
+        "and a later one cannot displace an earlier one.\n"
+        "\nA reveal with no commitment is still valid -- it simply has nothing protecting\n"
+        "it -- and so is a reveal in the block's own coinbase, which cannot be stolen\n"
+        "because taking it means discarding the block it is in.\n",
+        {
+            {"solution", RPCArg::Type::STR_HEX, RPCArg::Optional::NO,
+             "The solution bytes, hex, exactly as they will be revealed: the seq=1..N-1 "
+             "chunks concatenated, WITHOUT the seq=0 <slot><payout> head"},
+            {"address", RPCArg::Type::STR, RPCArg::Optional::NO,
+             "The address to be paid, which must match the payout the reveal names"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "The SOLUTIONCOMMIT scriptPubKey"},
+            {RPCResult::Type::STR_HEX, "solutionhash", "SHA256d of the solution bytes, as committed"},
+        }},
+        RPCExamples{HelpExampleCli("createsolutioncommitment", "\"<solution hex>\" \"<address>\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+        {
+            const auto solution{TryParseHex<unsigned char>(request.params[0].get_str())};
+            if (!solution) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "solution must be hex");
+            }
+            if (solution->empty()) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "solution is empty");
+            }
+            const CTxDestination dest{DecodeDestination(request.params[1].get_str())};
+            if (!IsValidDestination(dest)) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "invalid address");
+            }
+            const CScript payout{GetScriptForDestination(dest)};
+            if (payout.size() > MAX_SCRIPT_ELEMENT_SIZE) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "payout script is too long to commit to");
+            }
+
+            // The same hash consensus computes over the revealed bytes.
+            const uint256 solution_hash{Hash(*solution)};
+            CScript script;
+            script << OP_RETURN << OP_SOLUTIONCOMMIT << ToByteVector(solution_hash)
+                   << std::vector<unsigned char>(payout.begin(), payout.end());
+            std::vector<valtype> sols;
+            if (Solver(script, sols) != TxoutType::SOLUTIONCOMMIT) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER,
+                                   "constructed script is not a valid SOLUTIONCOMMIT output");
+            }
+
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("hex", HexStr(script));
+            result.pushKV("solutionhash", solution_hash.GetHex());
+            return result;
+        },
+    };
+}
+
 static RPCHelpMan createsolutionpotclaim()
 {
     return RPCHelpMan{
@@ -803,6 +872,7 @@ void RegisterVoteRPCCommands(CRPCTable& t)
         {"voting", &getalgovote},
         {"voting", &getalgoreadiness},
         {"voting", &getalgoverdict},
+        {"mining", &createsolutioncommitment},
         {"mining", &createsolutionpotclaim},
         {"mining", &createsolutionpotconsolidate},
     };

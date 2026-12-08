@@ -3480,6 +3480,38 @@ bool Chainstate::RunAlgoVerifyForBlock(const CBlockIndex* prev, Algo algo, uint3
     return true;
 }
 
+bool Chainstate::SolutionCommitmentConflicts(const CBlockIndex* prev,
+                                             const dynamicalgo::BlockSolution& sol,
+                                             bool& conflicts, AlgoFailure& fail) const
+{
+    AssertLockHeld(cs_main);
+    conflicts = false;
+    if (!sol.found) return true;          // nothing to bind
+    if (!m_blockman.m_commit_db) {
+        // Read on the VALIDITY path, unlike the verdict store, so an absent store is not
+        // answerable as "no commitment": that would silently accept a solution the network
+        // binds to someone else. Same escalation as unreadable slot data -- halt rather
+        // than disagree.
+        fail.fatal = true;
+        fail.err = "Dynamic-algo solution-commitment store not open";
+        return false;
+    }
+    // Strictly below the revealing block's own height: a commitment in the SAME block is
+    // no commitment, or a thief could commit and reveal together in one block it mines.
+    const int reveal_height{prev ? prev->nHeight + 1 : 0};
+    int commit_height{0};
+    std::vector<unsigned char> committed_payout;
+    if (m_blockman.m_commit_db->FindEarliest(Hash(sol.bytes), reveal_height,
+                                             commit_height, committed_payout)
+        && committed_payout != sol.payout) {
+        LogPrint(BCLog::VALIDATION,
+                 "dynamic algo: solution is committed at height %d to a different "
+                 "payout\n", commit_height);
+        conflicts = true;
+    }
+    return true;
+}
+
 bool Chainstate::ResolveAlgoReward(const CBlockIndex* prev, Algo algo, uint32_t nbits,
                                    const dynamicalgo::BlockSolution& sol,
                                    CAmount subsidy, CAmount fees,
@@ -3522,28 +3554,10 @@ bool Chainstate::ResolveAlgoReward(const CBlockIndex* prev, Algo algo, uint32_t 
     // the verifier runs, so a wrong payout costs one empty-solution run rather than two.
     const dynamicalgo::BlockSolution kNoSolution{};
     const dynamicalgo::BlockSolution* use{&sol};
-    if (sol.found) {
-        if (!m_blockman.m_commit_db) {
-            // Read on the VALIDITY path, unlike the verdict store, so an absent store is
-            // not answerable as "no commitment": that would silently accept a solution the
-            // network binds to someone else. Same escalation as unreadable slot data.
-            out.fail.fatal = true;
-            out.fail.err = "Dynamic-algo solution-commitment store not open";
-            return false;
-        }
-        // Strictly below the revealing block's own height: a commitment in the SAME block
-        // is no commitment, or a thief could commit and reveal together in one block.
-        const int reveal_height{prev ? prev->nHeight + 1 : 0};
-        int commit_height{0};
-        std::vector<unsigned char> committed_payout;
-        if (m_blockman.m_commit_db->FindEarliest(Hash(sol.bytes), reveal_height,
-                                                 commit_height, committed_payout)
-            && committed_payout != sol.payout) {
-            LogPrint(BCLog::VALIDATION,
-                     "dynamic algo: solution is committed at height %d to a different "
-                     "payout; pricing the no-solution branch\n", commit_height);
-            use = &kNoSolution;
-        }
+    {
+        bool conflicts{false};
+        if (!SolutionCommitmentConflicts(prev, sol, conflicts, out.fail)) return false;
+        if (conflicts) use = &kNoSolution;  // priced exactly as a block carrying none
     }
 
     AlgoVerifyResult vr;
